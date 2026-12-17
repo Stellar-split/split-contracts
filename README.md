@@ -107,6 +107,13 @@ get_invoice(env: Env, invoice_id: u64) -> Invoice
 
 Returns the full invoice struct.
 
+### Payment orchestration
+
+The split contract also supports bounded multi-token distributions, priority
+waterfalls, conditional direct payments, and persisted invoice payment batches.
+See [payment orchestration](docs/ISSUE_1225_1228_PAYMENT_ORCHESTRATION.md) for
+the API semantics, validation order, emitted events, and batch lifecycle.
+
 ## Testnet Contract Address
 
 ```

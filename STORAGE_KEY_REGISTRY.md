@@ -219,6 +219,7 @@ Keys with two or three fields for efficient multi-dimensional lookups.
 | `Template(creator, name)` | `(Symbol, Address, Symbol)` | v1 | InvoiceTemplate | Invoice template for (creator, name) |
 | `TemplateVersion(creator, name, version)` | `(Symbol, Address, Symbol, u32)` | #210 | InvoiceTemplate | Versioned template for (creator, name, version) |
 | `TemplateVersionCount(creator, name)` | `(Symbol, Address, Symbol)` | #210 | u32 | Template version counter for (creator, name) |
+| `WaterfallState(payer, id)` | `(Symbol, Address, u64)` | #1226 | WaterfallState | Final state and per-recipient payouts for a payer-owned waterfall execution |
 
 ## Incremental Update Model (#948)
 
