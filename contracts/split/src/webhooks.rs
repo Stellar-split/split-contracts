@@ -157,6 +157,26 @@ pub struct WebhookDelivery {
     pub next_retry_ledger: u32,
 }
 
+/// Stable, relay-friendly representation of a delivery.
+///
+/// This deliberately contains only deterministic on-chain fields. Relayers
+/// can serialize it as JSON without reinterpreting event topics or querying
+/// mutable webhook configuration, while the underlying delivery remains the
+/// source of truth for acknowledgement and retry operations.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebhookPayload {
+    pub delivery_id: u64,
+    pub webhook_id: u64,
+    pub invoice_id: u64,
+    pub event: u32,
+    pub from_status: OptionalInvoiceStatus,
+    pub to_status: OptionalInvoiceStatus,
+    pub status: DeliveryStatus,
+    pub attempt: u32,
+    pub created_ledger: u32,
+}
+
 /// Aggregated tracking statistics for a webhook.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -236,6 +256,27 @@ pub fn get_webhook(env: &Env, webhook_id: u64) -> Option<Webhook> {
 
 pub fn get_delivery(env: &Env, delivery_id: u64) -> Option<WebhookDelivery> {
     env.storage().persistent().get(&WebhookKey::Delivery(delivery_id))
+}
+
+/// Format a stored delivery into the canonical payload consumed by off-chain
+/// webhook relayers. Formatting is pure and never mutates delivery state.
+pub fn payload_for(delivery: &WebhookDelivery) -> WebhookPayload {
+    WebhookPayload {
+        delivery_id: delivery.id,
+        webhook_id: delivery.webhook_id,
+        invoice_id: delivery.invoice_id,
+        event: delivery.event,
+        from_status: delivery.from_status.clone(),
+        to_status: delivery.to_status.clone(),
+        status: delivery.status,
+        attempt: delivery.attempts,
+        created_ledger: delivery.created_ledger,
+    }
+}
+
+/// Return a canonical payload for a delivery if it exists.
+pub fn get_delivery_payload(env: &Env, delivery_id: u64) -> Option<WebhookPayload> {
+    get_delivery(env, delivery_id).map(|delivery| payload_for(&delivery))
 }
 
 fn load_webhook(env: &Env, webhook_id: u64) -> Webhook {
@@ -1099,6 +1140,13 @@ mod tests {
             assert_eq!(d.invoice_id, 123);
             assert_eq!(d.from_status, OptionalInvoiceStatus::Some(InvoiceStatus::Pending));
             assert_eq!(d.to_status, OptionalInvoiceStatus::Some(InvoiceStatus::Released));
+
+            let payload = get_delivery_payload(&env, d.id).unwrap();
+            assert_eq!(payload.delivery_id, d.id);
+            assert_eq!(payload.webhook_id, wh_id);
+            assert_eq!(payload.invoice_id, 123);
+            assert_eq!(payload.attempt, d.attempts);
+            assert_eq!(payload.to_status, OptionalInvoiceStatus::Some(InvoiceStatus::Released));
         });
     }
 }

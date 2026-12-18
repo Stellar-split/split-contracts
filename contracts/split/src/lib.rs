@@ -17816,6 +17816,12 @@ impl SplitContract {
         webhooks::get_delivery(&env, delivery_id)
     }
 
+    /// Return the canonical, deterministic payload for a webhook delivery.
+    /// Relayers should use this shape when constructing off-chain JSON bodies.
+    pub fn get_webhook_payload(env: Env, delivery_id: u64) -> Option<webhooks::WebhookPayload> {
+        webhooks::get_delivery_payload(&env, delivery_id)
+    }
+
     /// Return the most recent deliveries for a webhook (oldest first).
     pub fn list_webhook_deliveries(env: Env, webhook_id: u64) -> Vec<webhooks::WebhookDelivery> {
         webhooks::list_deliveries(&env, webhook_id)
