@@ -3616,6 +3616,188 @@ fn test_archive_pending_invoice_panics() {
     c.archive_invoice(&id);
 }
 
+#[test]
+fn test_notify_expired_auto_archives_unfunded_invoice() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    env.ledger().set_timestamp(999);
+    let id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 1_000);
+    env.ledger().set_timestamp(1_000);
+
+    c.notify_expired(&id);
+
+    assert_eq!(c.get_invoice(&id).status, InvoiceStatus::Expired);
+    assert!(is_invoice_archived(&env, id));
+}
+
+#[test]
+#[should_panic(expected = "InvalidStatus")]
+fn test_expiry_notification_does_not_bypass_refund_grace_period() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &50);
+    env.ledger().set_timestamp(999);
+
+    let mut options = default_options(&env);
+    options.refund_grace_secs = Some(60);
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(recipient);
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100_i128);
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &1_000_u64,
+        &options,
+    );
+    c.pay(&payer, &id, &50_i128, &0_u64, &false, &false, &None);
+    env.ledger().set_timestamp(1_000);
+    c.notify_expired(&id);
+
+    c.refund(&id);
+}
+
+#[test]
+fn test_custom_percentages_preserve_total_with_largest_remainder_rounding() {
+    let env = Env::default();
+    let mut ratios = Vec::new(&env);
+    ratios.push_back(1_u32);
+    ratios.push_back(1_u32);
+    ratios.push_back(1_u32);
+
+    assert_eq!(validate_ratios(&ratios, 3), Ok(()));
+
+    let mut weights = Vec::new(&env);
+    weights.push_back(1_i128);
+    weights.push_back(1_i128);
+    weights.push_back(1_i128);
+    let distribution = calc::distribute_with_remainder(&env, 10, &weights, 3).unwrap();
+
+    assert_eq!(distribution.get_unchecked(0), 4);
+    assert_eq!(distribution.get_unchecked(1), 3);
+    assert_eq!(distribution.get_unchecked(2), 3);
+    assert_eq!(distribution.iter().sum::<i128>(), 10);
+}
+
+#[test]
+fn test_custom_percentages_reject_zero_and_incomplete_schedules() {
+    let env = Env::default();
+    let mut zero_share = Vec::new(&env);
+    zero_share.push_back(10_000_u32);
+    zero_share.push_back(0_u32);
+    assert_eq!(
+        validate_ratios(&zero_share, 10_000),
+        Err(ContractError::InvalidRatio)
+    );
+
+    let mut incomplete = Vec::new(&env);
+    incomplete.push_back(4_000_u32);
+    incomplete.push_back(5_000_u32);
+    assert_eq!(
+        validate_ratios(&incomplete, 10_000),
+        Err(ContractError::InvalidRatio)
+    );
+}
+
+#[test]
+fn test_custom_percentages_drive_the_release_distribution() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &10);
+    env.ledger().set_timestamp(1_000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(r1.clone());
+    recipients.push_back(r2.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(5_i128);
+    amounts.push_back(5_i128);
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    let mut ratios = Vec::new(&env);
+    ratios.push_back(1_u32);
+    ratios.push_back(2_u32);
+    c.set_invoice_custom_percentages(&creator, &id, &ratios, &3_u64);
+
+    c.pay(&payer, &id, &10_i128, &0_u64, &false, &false, &None);
+
+    assert_eq!(tk.balance(&r1), 3);
+    assert_eq!(tk.balance(&r2), 7);
+}
+
+#[test]
+fn test_invoice_display_memo_and_note_are_bounded_metadata() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+    let id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 9_999);
+
+    let memo = String::from_str(&env, "April design work");
+    let note = String::from_str(&env, "Release after the delivery review.");
+    c.set_invoice_display_memo(&creator, &id, &memo);
+    c.set_invoice_note(&creator, &id, &note, &7_u32);
+
+    assert_eq!(c.get_invoice_display_memo(&id), Some(memo));
+    let stored_note = c.get_invoice_note(&id).unwrap();
+    assert_eq!(stored_note.note, note);
+    assert_eq!(stored_note.priority, 7);
+}
+
+#[test]
+fn test_remove_recipient_uses_creator_authorized_rebalance_rules() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(r1.clone());
+    recipients.push_back(r2.clone());
+    recipients.push_back(r3.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100_i128);
+    amounts.push_back(200_i128);
+    amounts.push_back(300_i128);
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+
+    c.remove_recipient(&creator, &id, &r2);
+    let invoice = c.get_invoice(&id);
+    assert_eq!(invoice.recipients.len(), 2);
+    assert!(!invoice.recipients.contains(&r2));
+    assert_eq!(invoice.amounts.iter().sum::<i128>(), 600);
+}
+
 // ---------------------------------------------------------------------------
 // Issue #42: event topic schema
 // ---------------------------------------------------------------------------
