@@ -31,6 +31,7 @@ Implementation: `contracts/split/src/webhooks.rs`.
 | `admin_remove_webhook(admin, webhook_id)` | Operator+ | Force-remove an abusive webhook |
 | `get_webhook(webhook_id)` / `list_webhooks()` / `list_owner_webhooks(owner)` | — | Read webhooks |
 | `get_webhook_delivery(delivery_id)` / `list_webhook_deliveries(webhook_id)` | — | Read delivery status |
+| `get_webhook_payload(delivery_id)` | — | Read the canonical relay payload without reinterpreting event topics |
 | `retry_webhook_delivery(delivery_id) -> DeliveryStatus` | anyone | Retry a pending delivery once due |
 | `ack_webhook_delivery(owner, delivery_id, success) -> DeliveryStatus` | owner | Report an endpoint delivery result |
 
