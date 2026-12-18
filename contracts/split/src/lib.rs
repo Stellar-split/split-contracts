@@ -77,6 +77,8 @@ const DEFAULT_INVOICE_STORAGE_QUOTA: u64 = 65_536;
 mod constants;
 mod error;
 mod payment_schedule_optimizer;
+/// Bounded retry and state-transition rules for failed recipient payouts.
+pub mod payment_lifecycle;
 // Issue #1219: Event filtering and query capabilities for invoice events.
 mod invoice_event_filtering;
 // Issue #1220: Comprehensive contract state validation.
@@ -1878,6 +1880,42 @@ fn failed_payout_record_key(invoice_id: u64, recipient: &Address) -> (Symbol, u6
     (symbol_short!("fp_rec"), invoice_id, recipient.clone())
 }
 
+/// Retry metadata is stored separately from the legacy amount-only record so
+/// existing failed payouts remain readable after this upgrade.
+fn failed_payout_retry_key(invoice_id: u64, recipient: &Address) -> (Symbol, u64, Address) {
+    (symbol_short!("fp_retry"), invoice_id, recipient.clone())
+}
+
+fn get_failed_payout_retry_internal(
+    env: &Env,
+    invoice_id: u64,
+    recipient: &Address,
+) -> Option<payment_lifecycle::PaymentRetry> {
+    env.storage()
+        .persistent()
+        .get(&failed_payout_retry_key(invoice_id, recipient))
+}
+
+/// Record a retryable transfer failure. The initial transfer counts as an
+/// attempt, so retries cannot be used to create an unbounded on-chain loop.
+fn schedule_failed_payout_retry(
+    env: &Env,
+    invoice_id: u64,
+    recipient: &Address,
+    amount: i128,
+) -> payment_lifecycle::PaymentRetry {
+    let previous = get_failed_payout_retry_internal(env, invoice_id, recipient);
+    let record = payment_lifecycle::after_failure(
+        amount,
+        previous.map(|existing| existing.attempts).unwrap_or(0),
+        env.ledger().sequence(),
+    );
+    env.storage()
+        .persistent()
+        .set(&failed_payout_retry_key(invoice_id, recipient), &record);
+    record
+}
+
 /// Issue #504: Attempt a token transfer, returning Ok(()) on success or
 /// Err(reason_string) if the transfer fails or panics.
 ///
@@ -1919,6 +1957,7 @@ fn record_failed_payout(
         &failed_payout_record_key(invoice_id, recipient),
         &amount,
     );
+    let retry = schedule_failed_payout_retry(env, invoice_id, recipient, amount);
 
     // Append recipient to the failed-payouts list if not already present.
     let mut failed: Vec<Address> = env
@@ -1936,6 +1975,10 @@ fn record_failed_payout(
     // Emit event with reason.
     let reason_str = String::from_str(env, reason);
     events::payout_failed(env, invoice_id, recipient, amount, &reason_str);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("pay_rtry"), invoice_id),
+        (recipient.clone(), retry.attempts, retry.next_retry_ledger, retry.state),
+    );
 }
 
 /// Per-invoice last failed payout ledger — persistent storage.
@@ -2551,6 +2594,15 @@ fn require_cosigner_threshold_met(env: &Env, id: u64) {
 
 fn funding_token_for(invoice: &Invoice) -> Address {
     invoice.funding_token.clone()
+}
+
+/// Authorize a payment at the point where funds are about to be moved.
+///
+/// Entry points also authenticate early for a clearer caller error, but this
+/// guard is intentionally kept beside `_pay` so future payment variants cannot
+/// accidentally bypass the signer check while reusing the settlement logic.
+fn require_payment_authorization(payer: &Address) {
+    payer.require_auth();
 }
 
 fn recipient_token_for(invoice: &Invoice, idx: usize) -> Address {
@@ -5187,6 +5239,19 @@ impl SplitContract {
             .persistent()
             .get(&failed_payouts_key(invoice_id))
             .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Return bounded retry metadata for a failed recipient payout.
+    ///
+    /// `None` means the payout is not awaiting a retry (or was created before
+    /// retry metadata was introduced). The legacy amount-only record remains
+    /// readable through `claim_fallback` for upgrade compatibility.
+    pub fn get_failed_payout_retry(
+        env: Env,
+        invoice_id: u64,
+        recipient: Address,
+    ) -> Option<payment_lifecycle::PaymentRetry> {
+        get_failed_payout_retry_internal(&env, invoice_id, &recipient)
     }
 
     /// Queryable snapshot of an invoice's funding stats, including cumulative_contributed
@@ -8313,6 +8378,7 @@ impl SplitContract {
         attestation_hash: Option<BytesN<32>>,
         donate_on_failure: bool,
     ) {
+        require_payment_authorization(payer);
         let plan_storage_key = plan_key(invoice_id, payer);
         if let Some(mut plan) = env
             .storage()
@@ -10876,12 +10942,13 @@ impl SplitContract {
     /// Recipient can claim their payout after the invoice is Released.
     /// Issue #505: Retry a payout to a recipient whose account was missing at release time.
     ///
-    /// Re-validates that the recipient account now exists on the ledger. If it does, executes
-    /// the transfer and removes them from FailedPayouts. If FailedPayouts is now empty, the
-    /// invoice is finalised (status → Released) and the open-invoice counter is decremented.
-    /// If the account is still missing, emits RecipientAccountMissing again and returns an error.
+    /// Re-validates that the recipient account now exists on the ledger. The recipient must
+    /// authorize this recovery action, and retries are permitted only after their recorded
+    /// exponential-backoff deadline. A transient failure is retained and rescheduled rather
+    /// than reverting the recovery transaction; terminal failures remain inspectable.
     pub fn retry_failed_payout(env: Env, invoice_id: u64, recipient: Address) {
         require_not_paused(&env);
+        recipient.require_auth();
         let mut invoice = load_invoice(&env, invoice_id);
 
         // Load and validate the failed-payouts list.
@@ -10896,6 +10963,19 @@ impl SplitContract {
             "recipient not in failed payouts"
         );
 
+        // Payouts created before retry metadata existed remain retryable once.
+        // The amount-only record is intentionally left as the compatibility source.
+        if let Some(retry) = get_failed_payout_retry_internal(&env, invoice_id, &recipient) {
+            assert!(
+                retry.state != payment_lifecycle::PaymentState::Failed,
+                "payment retry limit reached"
+            );
+            assert!(
+                env.ledger().sequence() >= retry.next_retry_ledger,
+                "payment retry not yet due"
+            );
+        }
+
         let funding_token_client = token::Client::new(&env, &funding_token_for(&invoice));
 
         // Re-check account existence.
@@ -10909,7 +10989,17 @@ impl SplitContract {
 
         if !account_exists {
             events::recipient_account_missing(&env, invoice_id, &recipient);
-            env.panic_with_error(ContractError::RecipientAccountMissing);
+            let amount: i128 = env
+                .storage()
+                .persistent()
+                .get(&failed_payout_record_key(invoice_id, &recipient))
+                .expect("failed payout amount not found");
+            let retry = schedule_failed_payout_retry(&env, invoice_id, &recipient, amount);
+            env.events().publish(
+                (symbol_short!("split"), symbol_short!("pay_rtry"), invoice_id),
+                (recipient, retry.attempts, retry.next_retry_ledger, retry.state),
+            );
+            return;
         }
 
         // Find recipient index and compute their payout amount.
@@ -10934,11 +11024,34 @@ impl SplitContract {
                 .expect("ArithmeticOverflow")
         };
 
-        // Execute transfer.
-        funding_token_client.transfer(
+        // Execute the recipient transfer without allowing a transient token
+        // failure to discard the retry metadata created above.
+        if try_transfer(
+            &env,
+            &funding_token_client.address,
             &env.current_contract_address(),
             &recipient,
-            &payout,
+            payout,
+        )
+        .is_err()
+        {
+            let retry = schedule_failed_payout_retry(&env, invoice_id, &recipient, payout);
+            env.events().publish(
+                (symbol_short!("split"), symbol_short!("pay_rtry"), invoice_id),
+                (recipient, retry.attempts, retry.next_retry_ledger, retry.state),
+            );
+            return;
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&failed_payout_retry_key(invoice_id, &recipient));
+        env.storage()
+            .persistent()
+            .remove(&failed_payout_record_key(invoice_id, &recipient));
+        env.events().publish(
+            (symbol_short!("split"), symbol_short!("pay_done"), invoice_id),
+            recipient.clone(),
         );
 
         // Remove from failed list.
@@ -17686,6 +17799,12 @@ impl SplitContract {
     /// Return a delivery record by id.
     pub fn get_webhook_delivery(env: Env, delivery_id: u64) -> Option<webhooks::WebhookDelivery> {
         webhooks::get_delivery(&env, delivery_id)
+    }
+
+    /// Return the canonical, deterministic payload for a webhook delivery.
+    /// Relayers should use this shape when constructing off-chain JSON bodies.
+    pub fn get_webhook_payload(env: Env, delivery_id: u64) -> Option<webhooks::WebhookPayload> {
+        webhooks::get_delivery_payload(&env, delivery_id)
     }
 
     /// Return the most recent deliveries for a webhook (oldest first).
