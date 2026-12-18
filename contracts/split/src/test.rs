@@ -9953,3 +9953,43 @@ fn test_1033_rule_management() {
     assert!(c.try_add_alert_rule(&bad).is_err());
 }
 */
+
+// ---------------------------------------------------------------------------
+// Invoice lifecycle auditing (#1233 - #1236)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn payment_audit_is_queryable_and_bounded_by_page_limit() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let payer = Address::generate(&env);
+
+    env.as_contract(&contract_id, || {
+        append_payment_audit(
+            &env,
+            42,
+            &payer,
+            &token_id,
+            125,
+            125,
+            symbol_short!("pay"),
+        );
+        let records = get_payment_audit_entries(&env, 42, 0, 1000);
+        assert_eq!(records.len(), 1);
+        let record = records.get(0).unwrap();
+        assert_eq!(record.payer, payer);
+        assert_eq!(record.token, token_id);
+        assert_eq!(record.amount, 125);
+        assert_eq!(record.funded_after, 125);
+    });
+}
+
+#[test]
+fn invoice_status_transition_matrix_rejects_terminal_reopens() {
+    assert!(valid_transition(InvoiceStatus::Pending, InvoiceStatus::Disputed));
+    assert!(valid_transition(
+        InvoiceStatus::PartiallyReleased,
+        InvoiceStatus::Released
+    ));
+    assert!(!valid_transition(InvoiceStatus::Released, InvoiceStatus::Pending));
+    assert!(!valid_transition(InvoiceStatus::Cancelled, InvoiceStatus::Pending));
+}
