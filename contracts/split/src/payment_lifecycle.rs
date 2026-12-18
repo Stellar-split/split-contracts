@@ -61,6 +61,30 @@ pub fn can_transition(from: PaymentState, to: PaymentState) -> bool {
         )
 }
 
+/// Build the next persisted retry record after a failed transfer.
+///
+/// `previous_attempts` is the number already recorded before the failure. The
+/// returned count includes this failure, which keeps the retry budget bounded
+/// even when a keeper repeatedly submits recovery transactions.
+pub fn after_failure(amount: i128, previous_attempts: u32, current_ledger: u32) -> PaymentRetry {
+    let attempts = previous_attempts.saturating_add(1);
+    let terminal = attempts >= MAX_PAYMENT_ATTEMPTS;
+    PaymentRetry {
+        amount,
+        attempts,
+        next_retry_ledger: if terminal {
+            0
+        } else {
+            current_ledger.saturating_add(backoff_ledgers(attempts))
+        },
+        state: if terminal {
+            PaymentState::Failed
+        } else {
+            PaymentState::RetryScheduled
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +102,19 @@ mod tests {
         assert!(can_transition(PaymentState::RetryScheduled, PaymentState::Failed));
         assert!(!can_transition(PaymentState::Completed, PaymentState::RetryScheduled));
         assert!(!can_transition(PaymentState::Failed, PaymentState::RetryScheduled));
+    }
+
+    #[test]
+    fn failed_transfers_schedule_then_exhaust_retries() {
+        let first = after_failure(500, 0, 100);
+        assert_eq!(first.amount, 500);
+        assert_eq!(first.attempts, 1);
+        assert_eq!(first.next_retry_ledger, 100 + RETRY_BASE_LEDGERS);
+        assert_eq!(first.state, PaymentState::RetryScheduled);
+
+        let terminal = after_failure(500, MAX_PAYMENT_ATTEMPTS - 1, 999);
+        assert_eq!(terminal.attempts, MAX_PAYMENT_ATTEMPTS);
+        assert_eq!(terminal.next_retry_ledger, 0);
+        assert_eq!(terminal.state, PaymentState::Failed);
     }
 }

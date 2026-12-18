@@ -1905,26 +1905,11 @@ fn schedule_failed_payout_retry(
     amount: i128,
 ) -> payment_lifecycle::PaymentRetry {
     let previous = get_failed_payout_retry_internal(env, invoice_id, recipient);
-    let attempts = previous
-        .map(|record| record.attempts.saturating_add(1))
-        .unwrap_or(1);
-    let terminal = attempts >= payment_lifecycle::MAX_PAYMENT_ATTEMPTS;
-    let record = payment_lifecycle::PaymentRetry {
+    let record = payment_lifecycle::after_failure(
         amount,
-        attempts,
-        next_retry_ledger: if terminal {
-            0
-        } else {
-            env.ledger()
-                .sequence()
-                .saturating_add(payment_lifecycle::backoff_ledgers(attempts))
-        },
-        state: if terminal {
-            payment_lifecycle::PaymentState::Failed
-        } else {
-            payment_lifecycle::PaymentState::RetryScheduled
-        },
-    };
+        previous.map(|existing| existing.attempts).unwrap_or(0),
+        env.ledger().sequence(),
+    );
     env.storage()
         .persistent()
         .set(&failed_payout_retry_key(invoice_id, recipient), &record);
