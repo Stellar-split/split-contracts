@@ -73,6 +73,9 @@ const ORACLE_RATE_SCALE: i128 = 1_000_000;
 /// the test suite (~200 recipients, ~15KB) so it only trips on genuinely unbounded
 /// growth; admins can tighten it via `set_invoice_storage_quota`.
 const DEFAULT_INVOICE_STORAGE_QUOTA: u64 = 65_536;
+/// Bounded human-readable metadata retained on-chain for an invoice.
+const MAX_INVOICE_MEMO_BYTES: u32 = 128;
+const MAX_INVOICE_NOTE_BYTES: u32 = 1_024;
 
 mod constants;
 mod error;
@@ -1133,6 +1136,11 @@ fn required_memo_hash_key(invoice_id: u64) -> (Symbol, u64) {
     (symbol_short!("req_memo"), invoice_id)
 }
 
+/// Human-readable creator memo; distinct from the payment-matching memo hash.
+fn invoice_memo_text_key(invoice_id: u64) -> (Symbol, u64) {
+    (symbol_short!("inv_memo"), invoice_id)
+}
+
 /// Issue #452: per-invoice tags.
 fn invoice_tags_key(invoice_id: u64) -> (Symbol, u64) {
     (symbol_short!("inv_tags"), invoice_id)
@@ -1602,27 +1610,51 @@ fn validate_milestones(env: &Env, milestones: &Vec<u32>) {
     let _ = env;
 }
 
-/// Validate that `ratios` is non-empty, each element is strictly less than
-/// `denominator`, and their sum equals exactly `denominator`.
+/// Validate that `ratios` is non-empty, contains only positive shares no
+/// greater than `denominator`, and sums exactly to `denominator`.
 ///
 /// Returns `Ok(())` on success, or:
 /// - [`ContractError::EmptyRecipientList`] when the slice is empty.
-/// - [`ContractError::InvalidRatio`] when any ratio >= denominator or the sum differs.
+/// - [`ContractError::InvalidRatio`] when the denominator is invalid, any
+///   share is invalid, or the sum differs.
 pub(crate) fn validate_ratios(ratios: &Vec<u32>, denominator: u64) -> Result<(), ContractError> {
     if ratios.is_empty() {
         return Err(ContractError::EmptyRecipientList);
     }
+    if denominator == 0 || denominator > u32::MAX as u64 {
+        return Err(ContractError::InvalidRatio);
+    }
     let denom = denominator as u32;
     for r in ratios.iter() {
-        if r >= denom {
+        if r == 0 || r > denom {
             return Err(ContractError::InvalidRatio);
         }
     }
-    let sum: u32 = ratios.iter().fold(0u32, |acc, r| acc.saturating_add(r));
-    if sum != denom {
+    let sum: u64 = ratios.iter().fold(0u64, |acc, r| acc.saturating_add(r as u64));
+    if sum != denominator {
         return Err(ContractError::InvalidRatio);
     }
     Ok(())
+}
+
+/// Convert a validated invoice percentage schedule into deterministic integer
+/// payouts. Keeping this in one place prevents release, retry, and claim
+/// paths from applying a ratio to an already-recipient-specific amount.
+fn custom_percentage_payouts(env: &Env, invoice: &Invoice, total: i128) -> Vec<i128> {
+    assert!(!invoice.ratios.is_empty(), "custom percentages are not configured");
+    assert!(
+        invoice.ratios.len() == invoice.recipients.len(),
+        "ratios length must match recipients"
+    );
+    if let Err(e) = validate_ratios(&invoice.ratios, invoice.ratio_denominator) {
+        env.panic_with_error(e);
+    }
+    let mut weights = Vec::new(env);
+    for ratio in invoice.ratios.iter() {
+        weights.push_back(ratio as i128);
+    }
+    calc::distribute_with_remainder(env, total, &weights, invoice.ratio_denominator as i128)
+        .unwrap_or_else(|e| env.panic_with_error(e))
 }
 
 /// Issue #519: enforce the allowed invoice status transitions.
@@ -2174,7 +2206,7 @@ fn maybe_archive_invoice(env: &Env, id: u64) {
         .or_else(|| env.storage().instance().get(&invoice_key(id)))
         .unwrap_or_else(|| panic!("invoice not found"));
 
-    if core.status != InvoiceStatus::Released && core.status != InvoiceStatus::Refunded {
+    if !invoice_is_archivable(&core) {
         return;
     }
 
@@ -2203,6 +2235,15 @@ fn maybe_archive_invoice(env: &Env, id: u64) {
     archive_invoice_storage(env, id, &core);
     record_archived(env, id, None);
     events::invoice_archived(env, id);
+}
+
+/// Terminal invoices are archival candidates. An expired invoice is safe to
+/// archive only before any funds arrive; funded expiry must retain its payment
+/// information until the grace/refund path has settled it.
+fn invoice_is_archivable(core: &InvoiceCore) -> bool {
+    core.status == InvoiceStatus::Released
+        || core.status == InvoiceStatus::Refunded
+        || (core.status == InvoiceStatus::Expired && core.funded == 0)
 }
 
 fn load_invoice(env: &Env, id: u64) -> Invoice {
@@ -3975,6 +4016,10 @@ impl SplitContract {
         check_not_paused(&env);
         old_address.require_auth();
 
+        if let Err(e) = validation::validate_recipient_address(&env, &new_address) {
+            env.panic_with_error(e);
+        }
+
         let mut invoice = load_invoice(&env, invoice_id);
         assert!(invoice.status == InvoiceStatus::Pending, "InvoiceNotPending");
 
@@ -3985,6 +4030,7 @@ impl SplitContract {
                 new_recipients.push_back(new_address.clone());
                 found = true;
             } else {
+                assert!(r != new_address, "RecipientAlreadyExists");
                 new_recipients.push_back(r);
             }
         }
@@ -3992,6 +4038,7 @@ impl SplitContract {
 
         invoice.recipients = new_recipients;
         save_invoice(&env, invoice_id, &invoice);
+        invalidate_invoice_ext_cache(&env, invoice_id);
 
         env.storage().persistent().set(
             &types::RecipientAddress(invoice_id, old_address.clone()),
@@ -6202,6 +6249,10 @@ impl SplitContract {
 
         // Validate split ratios (if provided) before any storage is touched.
         if !options.ratios.is_empty() {
+            assert!(
+                options.ratios.len() == recipients.len(),
+                "ratios length must match recipients"
+            );
             let denominator = options.ext.ratio_denominator.max(1);
             if let Err(e) = validate_ratios(&options.ratios, denominator) {
                 env.panic_with_error(e);
@@ -6340,6 +6391,19 @@ impl SplitContract {
         // See `create_invoice` — captured before `options` is consumed.
         let cosigners = options.cosigners.clone();
         let cosigner_threshold = options.cosigner_threshold;
+
+        // Keep the recipient-token creation path subject to the same custom
+        // percentage validation as `create_invoice`.
+        if !options.ratios.is_empty() {
+            assert!(
+                options.ratios.len() == recipient_addrs.len(),
+                "ratios length must match recipients"
+            );
+            let denominator = options.ext.ratio_denominator.max(1);
+            if let Err(e) = validate_ratios(&options.ratios, denominator) {
+                env.panic_with_error(e);
+            }
+        }
 
         let id = Self::_create_invoice_inner(
             &env,
@@ -10723,6 +10787,116 @@ impl SplitContract {
             .set(&required_memo_hash_key(invoice_id), &memo_hash);
     }
 
+    /// Store a short, human-readable memo for an invoice. This is display
+    /// metadata only; payment matching continues to use `set_invoice_memo`'s
+    /// fixed-size hash so free-form text can never affect settlement checks.
+    pub fn set_invoice_display_memo(
+        env: Env,
+        caller: Address,
+        invoice_id: u64,
+        memo: String,
+    ) {
+        require_not_paused(&env);
+        caller.require_auth();
+        assert!(memo.len() <= MAX_INVOICE_MEMO_BYTES, "memo exceeds maximum length");
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(
+            invoice.creator == caller || invoice.co_creators.iter().any(|c| c == caller),
+            "only a creator can set memo"
+        );
+        if memo.len() == 0 {
+            env.storage().persistent().remove(&invoice_memo_text_key(invoice_id));
+        } else {
+            env.storage().persistent().set(&invoice_memo_text_key(invoice_id), &memo);
+        }
+        append_audit_entry(&env, invoice_id, symbol_short!("set_memo"), &caller);
+    }
+
+    /// Return the optional display memo. It is deliberately separate from the
+    /// payment memo hash exposed through the settlement API.
+    pub fn get_invoice_display_memo(env: Env, invoice_id: u64) -> Option<String> {
+        env.storage().persistent().get(&invoice_memo_text_key(invoice_id))
+    }
+
+    /// Configure exact custom recipient percentages before funding begins.
+    /// Percentages use `denominator` units (normally 10_000 basis points) and
+    /// must be parallel to the recipient list. The setting is locked once a
+    /// payer has funded the invoice, preventing a post-payment reallocation.
+    pub fn set_invoice_custom_percentages(
+        env: Env,
+        caller: Address,
+        invoice_id: u64,
+        ratios: Vec<u32>,
+        denominator: u64,
+    ) {
+        require_not_paused(&env);
+        caller.require_auth();
+        let mut invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.creator == caller, "only creator can update percentages");
+        assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(invoice.funded == 0, "{}", ContractError::SplitRatioLocked as u32);
+        assert!(ratios.len() == invoice.recipients.len(), "ratios length must match recipients");
+        if let Err(e) = validate_ratios(&ratios, denominator) {
+            env.panic_with_error(e);
+        }
+        invoice.ratios = ratios;
+        invoice.ratio_denominator = denominator;
+        save_invoice(&env, invoice_id, &invoice);
+        append_audit_entry(&env, invoice_id, symbol_short!("set_ratio"), &caller);
+        events::split_adjusted(&env, invoice_id, &caller);
+    }
+
+    /// Remove a custom percentage schedule before funding begins. This is
+    /// intentionally explicit: recipient management cannot silently change a
+    /// payout schedule that a creator configured earlier.
+    pub fn clear_invoice_custom_percentages(env: Env, caller: Address, invoice_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        let mut invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.creator == caller, "only creator can update percentages");
+        assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(invoice.funded == 0, "{}", ContractError::SplitRatioLocked as u32);
+        invoice.ratios = Vec::new(&env);
+        invoice.ratio_denominator = 1;
+        save_invoice(&env, invoice_id, &invoice);
+        append_audit_entry(&env, invoice_id, symbol_short!("clr_ratio"), &caller);
+        events::split_adjusted(&env, invoice_id, &caller);
+    }
+
+    /// Calculate custom-percentage payouts using largest-remainder rounding.
+    /// The returned amounts always sum exactly to `total`.
+    pub fn preview_invoice_custom_percentages(
+        env: Env,
+        total: i128,
+        ratios: Vec<u32>,
+        denominator: u64,
+    ) -> Vec<i128> {
+        assert!(total >= 0, "amount must be non-negative");
+        if let Err(e) = validate_ratios(&ratios, denominator) {
+            env.panic_with_error(e);
+        }
+        let mut weights = Vec::new(&env);
+        for ratio in ratios.iter() {
+            weights.push_back(ratio as i128);
+        }
+        calc::distribute_with_remainder(&env, total, &weights, denominator as i128)
+            .unwrap_or_else(|e| env.panic_with_error(e))
+    }
+
+    /// Create or replace a bounded creator note. Notes are stored in the
+    /// versioned metadata record so existing deployments remain readable.
+    pub fn set_invoice_note(env: Env, caller: Address, invoice_id: u64, note: String, priority: u32) {
+        require_not_paused(&env);
+        caller.require_auth();
+        assert!(note.len() <= MAX_INVOICE_NOTE_BYTES, "note exceeds maximum length");
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.creator == caller || invoice.co_creators.iter().any(|c| c == caller), "only a creator can set note");
+        let meta = migrations::InvoiceMeta { note, priority };
+        env.storage().persistent().set(&migrations::invoice_meta_key_v3(invoice_id), &meta);
+        append_audit_entry(&env, invoice_id, symbol_short!("set_note"), &caller);
+    }
+
     /// Issue #451: Pay an invoice with memo validation.
     pub fn pay_with_validated_memo(
         env: Env,
@@ -10816,11 +10990,9 @@ impl SplitContract {
         let n = invoice.recipients.len();
 
         let proportional = if !invoice.ratios.is_empty() {
-            let amount = invoice.amounts.get(idx).unwrap();
-            let ratio = invoice.ratios.get(idx).unwrap();
-            let denom = invoice.ratio_denominator as u128;
-            let r = ratio as u128;
-            checked_proportion(amount as u128, r, denom).expect("ArithmeticOverflow")
+            custom_percentage_payouts(&env, &invoice, funded)
+                .get(idx)
+                .expect("recipient payout missing")
         } else if idx == n - 1 {
             // Last recipient gets remainder
             funded - {
@@ -10923,10 +11095,9 @@ impl SplitContract {
             .expect("recipient not in invoice") as u32;
         let amount = invoice.amounts.get(idx).unwrap();
         let payout = if !invoice.ratios.is_empty() {
-            let ratio = invoice.ratios.get(idx).unwrap();
-            let denom = invoice.ratio_denominator as u128;
-            let r = ratio as u128;
-            checked_proportion(amount as u128, r, denom).expect("ArithmeticOverflow")
+            custom_percentage_payouts(&env, &invoice, funded)
+                .get(idx)
+                .expect("recipient payout missing")
         } else if n == 1 {
             funded
         } else {
@@ -11390,6 +11561,12 @@ impl SplitContract {
 
         let funded = invoice.funded;
         let n = invoice.recipients.len();
+        let custom_stage_payouts = if invoice.ratios.is_empty() {
+            None
+        } else {
+            let stage_total = ((stage_bps as u128).saturating_mul(funded as u128) / 10_000u128) as i128;
+            Some(custom_percentage_payouts(&env, &invoice, stage_total))
+        };
         let mut total_fee: i128 = 0;
         let mut total_tax: i128 = 0;
 
@@ -11403,11 +11580,11 @@ impl SplitContract {
             let recipient = invoice.recipients.get(i).unwrap();
             let amount = invoice.amounts.get(i).unwrap();
             let payout_raw: i128 = if !invoice.ratios.is_empty() {
-                let ratio = invoice.ratios.get(i).unwrap();
-                let denom = invoice.ratio_denominator as u128;
-                let r = ratio as u128;
-                checked_proportion(amount as u128, r, denom)
-                    .expect("ArithmeticOverflow")
+                custom_stage_payouts
+                    .as_ref()
+                    .expect("custom percentages are configured")
+                    .get(i)
+                    .expect("recipient payout missing")
             } else {
                 ((amount as u128)
                     .saturating_mul(stage_bps as u128)
@@ -11651,6 +11828,11 @@ impl SplitContract {
 
         let total: i128 = invoice.amounts.iter().sum();
         let n = invoice.recipients.len();
+        let custom_full_payouts = if invoice.ratios.is_empty() {
+            None
+        } else {
+            Some(custom_percentage_payouts(env, invoice, funded))
+        };
         let mut distributed: i128 = 0;
         let mut total_fee: i128 = 0;
         let mut total_tax: i128 = 0;
@@ -11712,11 +11894,11 @@ impl SplitContract {
 
             // Issue: if split_rules are defined, compute payout from rule instead of amounts[].
             let proportional = if !invoice.ratios.is_empty() {
-                let amount = invoice.amounts.get(i).unwrap();
-                let ratio = invoice.ratios.get(i).unwrap();
-                let denom = invoice.ratio_denominator as u128;
-                let r = ratio as u128;
-                checked_proportion(amount as u128, r, denom).expect("ArithmeticOverflow")
+                custom_full_payouts
+                    .as_ref()
+                    .expect("custom percentages are configured")
+                    .get(i)
+                    .expect("recipient payout missing")
             } else if !invoice.split_rules.is_empty() {
                 let rule = invoice.split_rules.get(i).unwrap();
                 match rule {
@@ -12626,6 +12808,13 @@ impl SplitContract {
             &InvoiceStatus::Expired,
             &env.current_contract_address(),
         );
+
+        // There can be no refund work for an unfunded invoice. Archive it in
+        // the same expiry invocation so expired drafts do not retain a
+        // permanent-storage entry until a separate maintenance sweep.
+        if invoice.funded == 0 {
+            Self::archive_invoice(env, invoice_id);
+        }
     }
 
     /// Refund all payers once the invoice has expired.
@@ -12645,7 +12834,10 @@ impl SplitContract {
         require_fn_not_paused(&env, &symbol_short!("refund"));
         let mut invoice = load_invoice(&env, invoice_id);
 
-        if invoice.status == InvoiceStatus::Pending {
+        // Expiry notification and refund permission are separate: a
+        // permissionless `notify_expired` call must not bypass the configured
+        // recovery grace period before payer funds can be returned.
+        if invoice.status == InvoiceStatus::Pending || invoice.status == InvoiceStatus::Expired {
             let refund_deadline = match invoice.refund_grace_secs {
                 Some(grace_secs) => invoice.deadline.saturating_add(grace_secs),
                 None => invoice.deadline,
@@ -12775,6 +12967,10 @@ impl SplitContract {
         );
         // Clear reentrancy lock on normal exit.
         env.storage().temporary().remove(&reentrancy_lock_key());
+
+        // A successful refund is terminal. Move the record to compact
+        // archival storage immediately instead of requiring a later sweep.
+        Self::archive_invoice(env, invoice_id);
     }
 
     /// Backwards-compatible alias for the expiry-driven refund path.
@@ -13673,8 +13869,16 @@ impl SplitContract {
             env.panic_with_error(e);
         }
         assert!(
+            !invoice.recipients.contains(&recipient),
+            "recipient already exists"
+        );
+        assert!(
             invoice.funded == 0,
             "cannot add recipient after payment received"
+        );
+        assert!(
+            invoice.ratios.is_empty(),
+            "clear custom percentages before changing recipients"
         );
         assert!(amount > 0, "amount must be positive");
         // Issue #933: the new recipient must not push the invoice total past
@@ -13779,6 +13983,10 @@ impl SplitContract {
             "only creator can rebalance recipients"
         );
         assert!(invoice.funded == 0, "payments already received");
+        assert!(
+            invoice.ratios.is_empty(),
+            "clear custom percentages before changing recipients"
+        );
         assert!(invoice.recipients.len() >= 3, "InsufficientRecipients");
 
         let idx = invoice
@@ -13825,8 +14033,22 @@ impl SplitContract {
         invoice.claimed = new_claimed;
 
         save_invoice(&env, invoice_id, &invoice);
+        invalidate_invoice_ext_cache(&env, invoice_id);
         append_audit_entry(&env, invoice_id, symbol_short!("rebal"), &creator);
         events::recipients_rebalanced(&env, invoice_id, &remove_address, removed_amount);
+    }
+
+    /// Publicly named recipient-removal entry point. It preserves the same
+    /// pre-funding, creator-authorized and proportional-redistribution rules
+    /// as `rebalance_recipients` for callers that do not need to know the
+    /// implementation detail behind removal.
+    pub fn remove_recipient(
+        env: Env,
+        creator: Address,
+        invoice_id: u64,
+        recipient: Address,
+    ) {
+        Self::rebalance_recipients(env, creator, invoice_id, recipient)
     }
 
     // -----------------------------------------------------------------------
@@ -14670,8 +14892,9 @@ impl SplitContract {
     // Archive (issue #40)
     // -----------------------------------------------------------------------
 
-    /// Move a Released or Refunded invoice from persistent storage to instance
-    /// storage (cheaper, shorter TTL), freeing up persistent storage budget.
+    /// Move a terminal invoice from persistent storage to instance storage
+    /// (cheaper, shorter TTL), freeing up persistent storage budget. An
+    /// Expired invoice is archivable only when it has never received funds.
     ///
     /// Panics with "invoice not completed" if the invoice is still Pending or Cancelled.
     /// After archival, `get_invoice` still returns the invoice from instance storage.
@@ -14691,10 +14914,7 @@ impl SplitContract {
             .or_else(|| env.storage().instance().get(&invoice_key(invoice_id)))
             .expect("invoice not found");
 
-        assert!(
-            core.status == InvoiceStatus::Released || core.status == InvoiceStatus::Refunded,
-            "invoice not completed"
-        );
+        assert!(invoice_is_archivable(&core), "invoice not completed");
 
         let ext: InvoiceExt = env
             .storage()
@@ -14809,8 +15029,9 @@ impl SplitContract {
         events::invoice_archived(&env, invoice_id);
     }
 
-    /// Batch archive sweep. Accepts up to 20 invoice IDs; archives those that are
-    /// Released or Refunded. Returns the list of IDs actually archived.
+    /// Batch archive sweep. Accepts up to 20 invoice IDs; archives those that
+    /// are Released, Refunded, or unfunded Expired. Returns the list of IDs
+    /// actually archived.
     pub fn archive_invoices_batch(env: Env, invoice_ids: Vec<u64>) -> Vec<u64> {
         assert!(invoice_ids.len() <= 20, "batch limit exceeded");
 
@@ -14822,7 +15043,7 @@ impl SplitContract {
                 continue;
             }
             let core: InvoiceCore = env.storage().persistent().get(&invoice_key(id)).unwrap();
-            if core.status == InvoiceStatus::Released || core.status == InvoiceStatus::Refunded {
+            if invoice_is_archivable(&core) {
                 let ext: InvoiceExt = env
                     .storage()
                     .persistent()

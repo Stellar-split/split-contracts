@@ -107,6 +107,12 @@ get_invoice(env: Env, invoice_id: u64) -> Invoice
 
 Returns the full invoice struct.
 
+### Invoice lifecycle controls
+
+Expiry, custom recipient percentages, display memo/note metadata, and
+creator-authorized recipient management are documented in
+[`docs/ISSUE_1237_1240_INVOICE_LIFECYCLE_CONTROLS.md`](docs/ISSUE_1237_1240_INVOICE_LIFECYCLE_CONTROLS.md).
+
 ## Testnet Contract Address
 
 ```
