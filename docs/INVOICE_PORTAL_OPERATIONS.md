@@ -5,6 +5,19 @@ portal or SDK.  They deliberately keep bytes, document rendering, and search
 tokenisation off chain: Soroban is the source of truth for the invoice state,
 not an unbounded document or reporting store.
 
+## Entrypoint map
+
+| Portal action | Contract entrypoint |
+| --- | --- |
+| Record or list attachment metadata | `add_invoice_attachment`, `list_invoice_attachments` |
+| Index and query normalised text terms | `add_invoice_search_term`, `search_invoices` |
+| Obtain canonical export data | `export_invoice` |
+| Create, inspect, or release an invoice escrow | `create_escrow_account`, `get_escrow_account`, `release_escrow_account` |
+
+The attachment URI and selected export format are descriptive inputs. Neither
+authorises a remote fetch nor changes the transfer rules applied by the
+existing invoice lifecycle.
+
 ## Attachments
 
 `add_invoice_attachment` records a content hash, URI, media type, byte size,
