@@ -2611,6 +2611,15 @@ fn funding_token_for(invoice: &Invoice) -> Address {
     invoice.funding_token.clone()
 }
 
+/// Authorize a payment at the point where funds are about to be moved.
+///
+/// Entry points also authenticate early for a clearer caller error, but this
+/// guard is intentionally kept beside `_pay` so future payment variants cannot
+/// accidentally bypass the signer check while reusing the settlement logic.
+fn require_payment_authorization(payer: &Address) {
+    payer.require_auth();
+}
+
 fn recipient_token_for(invoice: &Invoice, idx: usize) -> Address {
     invoice
         .tokens
@@ -8384,6 +8393,7 @@ impl SplitContract {
         attestation_hash: Option<BytesN<32>>,
         donate_on_failure: bool,
     ) {
+        require_payment_authorization(payer);
         let plan_storage_key = plan_key(invoice_id, payer);
         if let Some(mut plan) = env
             .storage()
@@ -10953,6 +10963,7 @@ impl SplitContract {
     /// than reverting the recovery transaction; terminal failures remain inspectable.
     pub fn retry_failed_payout(env: Env, invoice_id: u64, recipient: Address) {
         require_not_paused(&env);
+        recipient.require_auth();
         let mut invoice = load_invoice(&env, invoice_id);
 
         // Load and validate the failed-payouts list.
