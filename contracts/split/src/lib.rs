@@ -101,6 +101,8 @@ mod invoice_compliance_checklist;
 pub mod split_rules;
 mod split_strategies;
 mod escrow_arbitration;
+// Issue #1257: bounded dispute escalation, deadlines and notification records.
+pub mod dispute_escalation;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
