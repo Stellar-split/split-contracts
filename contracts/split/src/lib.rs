@@ -101,6 +101,8 @@ mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
 mod batch_verify;
+// Issue #1273: Threat tally, risk assessment, reports and trend analysis.
+mod threat_analysis;
 pub mod compression;
 mod zk_commitment_verifier;
 pub mod aggregation;
