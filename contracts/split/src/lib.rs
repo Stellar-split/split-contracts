@@ -166,6 +166,10 @@ mod test_assertions;
 // Issue #1281: Contract lifecycle state machine.
 mod contract_lifecycle;
 mod cooperative;
+// Issue #1271: Input validation and output sanitization helpers.
+mod input_sanitization;
+// Issue #1269: Encrypted-data envelope and key ring helpers.
+mod data_encryption;
 mod state_pruning;
 mod education_lockup;
 // Issue #1288: Query DSL, filtering and aggregation helpers.
