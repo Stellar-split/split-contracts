@@ -146,6 +146,8 @@ pub mod shard_routing;
 mod insurance_pool;
 pub mod shard_messaging;
 mod sustainability;
+// Issue #1281: Contract lifecycle state machine.
+mod contract_lifecycle;
 mod cooperative;
 mod state_pruning;
 mod education_lockup;
