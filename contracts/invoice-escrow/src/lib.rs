@@ -1230,6 +1230,45 @@ impl InvoiceEscrowContract {
         Ok(())
     }
 
+    /// Recover funds from an escrow that can no longer complete normally.
+    /// This admin-only emergency path deliberately bypasses deadline and
+    /// release-gate checks, but still returns only the deposits recorded for
+    /// the supplied payers and records a terminal recovery state.
+    pub fn recover_escrow(env: Env, invoice_id: u64, payers: Vec<Address>) -> Result<(), Error> {
+        require_admin(&env);
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        if invoice.status == EscrowStatus::Released
+            || invoice.status == EscrowStatus::Refunded
+            || invoice.status == EscrowStatus::Cancelled
+        {
+            return Err(Error::InvalidStatus);
+        }
+
+        let token_client = token::Client::new(&env, &invoice.token);
+        let mut recovered: i128 = 0;
+        for payer in payers.iter() {
+            let amount: i128 = env
+                .storage()
+                .persistent()
+                .get(&deposit_key(invoice_id, &payer))
+                .unwrap_or(0);
+            if amount > 0 {
+                env.storage().persistent().remove(&deposit_key(invoice_id, &payer));
+                token_client.transfer(&env.current_contract_address(), &payer, &amount);
+                emit_refunded(&env, invoice_id, &payer, amount, &RefundReason::ErrorRecovery);
+                recovered = recovered.saturating_add(amount);
+            }
+        }
+        if recovered == 0 {
+            return Err(Error::InvalidAmount);
+        }
+        invoice.funded_amount = invoice.funded_amount.saturating_sub(recovered);
+        invoice.status = EscrowStatus::Refunded;
+        invoice.refund_reason = OptionalRefundReason::Some(RefundReason::ErrorRecovery);
+        save_invoice(&env, invoice_id, &invoice);
+        Ok(())
+    }
+
     /// Cancel an invoice. Only the admin may cancel.
     ///
     /// Transitions the invoice to `Cancelled`. If funds are held they must be
