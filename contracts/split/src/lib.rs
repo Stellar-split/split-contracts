@@ -152,6 +152,8 @@ mod webhooks;
 pub mod shard_routing;
 
 mod insurance_pool;
+// Issue #1278: State snapshot store with integrity verification and restore.
+mod state_snapshots;
 pub mod shard_messaging;
 mod sustainability;
 // Issue #1284: Two-level (L1/L2) cache with invalidation and consistency tracking.
