@@ -103,6 +103,8 @@ mod split_strategies;
 mod escrow_arbitration;
 // Issue #1257: bounded dispute escalation, deadlines and notification records.
 pub mod dispute_escalation;
+// Issue #1258: dispute ruling, fund distribution and immutable finalization.
+pub mod dispute_resolution;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
