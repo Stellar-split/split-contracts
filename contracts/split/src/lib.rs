@@ -149,6 +149,8 @@ mod sustainability;
 mod cooperative;
 mod state_pruning;
 mod education_lockup;
+// Issue #1285: Two-phase commit coordinator for distributed transactions.
+mod two_phase_commit;
 pub mod advance_deposits;
 
 // Issue #1033: Analytics and monitoring for usage tracking and alerts.
