@@ -101,6 +101,8 @@ mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
 mod batch_verify;
+// Issue #1274: Event stream synchronization cursor, conflict resolution and digest checks.
+mod event_synchronization;
 // Issue #1273: Threat tally, risk assessment, reports and trend analysis.
 mod threat_analysis;
 pub mod compression;
