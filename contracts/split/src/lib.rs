@@ -155,6 +155,8 @@ pub mod advance_deposits;
 mod analytics;
 mod monitoring;
 mod memory_bound_pow;
+// Issue #1289: Ecosystem protocol registry, standard compliance and version compatibility.
+mod ecosystem_registry;
 
 // Issue #1011: Enhanced emergency pause mechanism.
 pub mod emergency_pause;
