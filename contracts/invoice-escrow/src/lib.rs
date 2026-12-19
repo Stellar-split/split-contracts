@@ -1605,13 +1605,26 @@ impl InvoiceEscrowContract {
             status: DisputeStatus::Open,
         };
         save_dispute(&env, invoice_id, &dispute);
+        invoice.status = EscrowStatus::Disputed;
+        save_invoice(&env, invoice_id, &invoice);
         emit_dispute_raised(&env, invoice_id, &caller, now);
         Ok(())
+    }
+
+    /// Create a tracked dispute. Kept as an explicit entrypoint for clients
+    /// that model disputes as a first-class resource.
+    pub fn create_dispute(env: Env, caller: Address, invoice_id: u64) -> Result<(), Error> {
+        Self::raise_dispute(env, caller, invoice_id)
     }
 
     /// Return the dispute record for an invoice, if one has been raised.
     pub fn get_dispute(env: Env, invoice_id: u64) -> Option<Dispute> {
         get_dispute(&env, invoice_id)
+    }
+
+    /// Return the current tracked status of an invoice dispute.
+    pub fn dispute_status(env: Env, invoice_id: u64) -> OptionalDisputeStatus {
+        get_dispute(&env, invoice_id).map(|dispute| dispute.status).into()
     }
 
     /// Decide an open dispute. Arbiter only.
