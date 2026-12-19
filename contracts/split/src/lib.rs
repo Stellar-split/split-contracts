@@ -107,6 +107,8 @@ pub mod dispute_escalation;
 pub mod dispute_resolution;
 // Issue #1259: bounded appeal submission, review and decision override state.
 pub mod dispute_appeal;
+// Issue #1260: dispute metrics, reports, trends and arbitrator statistics.
+pub mod dispute_analytics;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
