@@ -181,6 +181,14 @@ mod event_sourcing;
 // Issue #1285: Two-phase commit coordinator for distributed transactions.
 mod two_phase_commit;
 pub mod advance_deposits;
+// Issue #1261: bounded dispute operation and decision audit trail.
+pub mod dispute_audit_trail;
+// Issue #1262: dispute event notification preferences and queue.
+pub mod dispute_notifications;
+// Issue #1263: dispute state and fund recovery procedures.
+pub mod dispute_recovery;
+// Issue #1264: role hierarchy and permission checks.
+pub mod access_control;
 
 // Issue #1033: Analytics and monitoring for usage tracking and alerts.
 mod analytics;
