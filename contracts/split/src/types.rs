@@ -180,6 +180,21 @@ pub struct InvoicePayment {
     pub amount: i128,
 }
 
+/// A bounded, queryable payment audit record.  Unlike the compact invoice
+/// audit entry this includes the token and accounting result needed by an
+/// indexer to reconcile a payment without replaying every payment shard.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PaymentAuditEntry {
+    pub payer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub funded_after: i128,
+    pub action: Symbol,
+    pub ledger: u32,
+    pub timestamp: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct Bid {

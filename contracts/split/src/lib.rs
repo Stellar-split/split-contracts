@@ -766,6 +766,11 @@ fn invoice_hot_key(id: u64) -> (Symbol, u64) {
 fn audit_log_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("log"), id)
 }
+/// Per-invoice payment audit records, stored separately from the compact
+/// action log so payment metadata can be queried without changing Invoice XDR.
+fn payment_audit_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("pay_aud"), id)
+}
 fn subscription_params_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("sub"), id)
 }
@@ -1730,6 +1735,7 @@ pub(crate) fn transition_status(
     }
     invoice.status = to;
     events::invoice_state_changed(env, invoice_id, Some(&from), &invoice.status, actor);
+    append_audit_entry(env, invoice_id, symbol_short!("st_chg"), actor);
 }
 
 /// Issue #299: Update creator stats on invoice creation.
@@ -2650,6 +2656,58 @@ fn append_audit_entry(env: &Env, id: u64, action: Symbol, actor: &Address) {
     } else {
         env.storage().persistent().set(&audit_log_key(id), &log);
     }
+}
+
+/// Maximum payment records retained per invoice.  Payments are also preserved
+/// in the sharded payment ledger; this bounded index exists solely for cheap
+/// audit queries and never becomes the source of truth for balances.
+const MAX_PAYMENT_AUDIT_ENTRIES: u32 = 100;
+
+fn append_payment_audit(
+    env: &Env,
+    invoice_id: u64,
+    payer: &Address,
+    token: &Address,
+    amount: i128,
+    funded_after: i128,
+    action: Symbol,
+) {
+    let key = payment_audit_key(invoice_id);
+    let mut entries: Vec<PaymentAuditEntry> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    entries.push_back(PaymentAuditEntry {
+        payer: payer.clone(),
+        token: token.clone(),
+        amount,
+        funded_after,
+        action,
+        ledger: env.ledger().sequence(),
+        timestamp: env.ledger().timestamp(),
+    });
+    if entries.len() > MAX_PAYMENT_AUDIT_ENTRIES {
+        entries.remove(0);
+    }
+    env.storage().persistent().set(&key, &entries);
+}
+
+fn get_payment_audit_entries(env: &Env, invoice_id: u64, offset: u32, limit: u32) -> Vec<PaymentAuditEntry> {
+    const MAX_QUERY_LIMIT: u32 = 50;
+    let entries: Vec<PaymentAuditEntry> = env
+        .storage()
+        .persistent()
+        .get(&payment_audit_key(invoice_id))
+        .unwrap_or_else(|| Vec::new(env));
+    let capped_limit = if limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { limit };
+    let mut result = Vec::new(env);
+    let mut index = offset;
+    while index < entries.len() && result.len() < capped_limit {
+        result.push_back(entries.get(index).unwrap());
+        index += 1;
+    }
+    result
 }
 
 fn notify_invoice(
@@ -4563,6 +4621,13 @@ impl SplitContract {
         caller.require_auth();
         let invoice = load_invoice(&env, invoice_id);
         assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(
+            new_deadline.is_some() || new_metadata_hash.is_some(),
+            "amendment must change at least one field"
+        );
+        if let Some(deadline) = new_deadline {
+            assert!(deadline > env.ledger().timestamp(), "new deadline must be in the future");
+        }
         let is_authorized = invoice.creator == caller || invoice.co_creators.iter().any(|c| c == caller);
         assert!(is_authorized, "{}", ContractError::NotAuthorizedCollaborator as u32);
 
@@ -4620,6 +4685,7 @@ impl SplitContract {
             if let Some(hash) = proposal.new_metadata_hash.clone() {
                 invoice.metadata_hash = Some(hash);
             }
+            invoice.version = invoice.version.checked_add(1).expect("invoice version overflow");
             proposal.executed = true;
             save_invoice(&env, invoice_id, &invoice);
             append_audit_entry(&env, invoice_id, symbol_short!("chg_appl"), &caller);
@@ -4633,6 +4699,13 @@ impl SplitContract {
     /// change proposal for an invoice, if any has ever been submitted.
     pub fn get_invoice_change_proposal(env: Env, invoice_id: u64) -> Option<InvoiceChangeProposal> {
         env.storage().persistent().get(&change_proposal_key(invoice_id))
+    }
+
+    /// Return whether the invoice's current state may move to `target`.
+    /// Mutating entrypoints remain responsible for their role-specific guards.
+    pub fn can_transition_invoice_status(env: Env, invoice_id: u64, target: InvoiceStatus) -> bool {
+        let invoice = load_invoice(&env, invoice_id);
+        valid_transition(invoice.status, target)
     }
 
     /// Dynamically adjust an invoice's smart split rules before any funds
@@ -5027,7 +5100,7 @@ impl SplitContract {
         require_not_paused(&env);
         creator.require_auth();
 
-        let invoice = load_invoice(&env, invoice_id);
+        let mut invoice = load_invoice(&env, invoice_id);
         assert!(
             invoice.creator == creator,
             "only creator can modify whitelist"
@@ -8885,6 +8958,15 @@ impl SplitContract {
             .set(&credit_key(payer), &(credit + 1));
 
         append_audit_entry(env, invoice_id, symbol_short!("pay"), payer);
+        append_payment_audit(
+            env,
+            invoice_id,
+            payer,
+            &funding_token_for(&invoice),
+            credited_amount,
+            invoice.funded,
+            symbol_short!("pay"),
+        );
         events::payment_received(env, invoice_id, payer, credited_amount, &funding_token_for(&invoice));
         // Issue #333: emit milestone events for any thresholds crossed by this payment.
         {
@@ -9120,6 +9202,15 @@ impl SplitContract {
             .set(&cumulative_key, &(cumulative + credited_amount));
 
         append_audit_entry(&env, invoice_id, symbol_short!("pay_tok"), &payer);
+        append_payment_audit(
+            &env,
+            invoice_id,
+            &payer,
+            &invoice_token,
+            credited_amount,
+            invoice.funded,
+            symbol_short!("pay_tok"),
+        );
         events::payment_received(&env, invoice_id, &payer, credited_amount, &funding_token_for(&invoice));
         check_and_emit_funding_checkpoints(&env, invoice_id, invoice.funded, total);
         Self::record_invoice_rate_limit(&env, invoice_id, &payer);
@@ -9228,6 +9319,15 @@ impl SplitContract {
             .set(&cumulative_key, &(cumulative + converted));
 
         append_audit_entry(&env, invoice_id, symbol_short!("brdg_pay"), &payer);
+        append_payment_audit(
+            &env,
+            invoice_id,
+            &payer,
+            &invoice_token,
+            converted,
+            invoice.funded,
+            symbol_short!("brdg_pay"),
+        );
         events::payment_received(&env, invoice_id, &payer, converted, &invoice_token);
         check_and_emit_funding_checkpoints(&env, invoice_id, invoice.funded, total);
         Self::record_invoice_rate_limit(&env, invoice_id, &payer);
@@ -9359,6 +9459,15 @@ impl SplitContract {
                 .set(&cumulative_key, &(cumulative + p.amount));
 
             append_audit_entry(env, p.invoice_id, action.clone(), payer);
+            append_payment_audit(
+                env,
+                p.invoice_id,
+                payer,
+                &shared_token,
+                p.amount,
+                inv.funded,
+                action.clone(),
+            );
             events::payment_received(env, p.invoice_id, payer, p.amount, &shared_token);
 
             let inv_total: i128 = inv.amounts.iter().sum();
@@ -10427,7 +10536,7 @@ impl SplitContract {
         require_not_paused(&env);
         creator.require_auth();
 
-        let invoice = load_invoice(&env, invoice_id);
+        let mut invoice = load_invoice(&env, invoice_id);
         assert!(
             invoice.creator == creator,
             "only creator can update metadata hash"
@@ -10445,6 +10554,12 @@ impl SplitContract {
         env.storage()
             .persistent()
             .set(&metadata_hash_key(invoice_id), &new_hash);
+
+        // Direct metadata updates are amendments too. Keep the visible invoice
+        // revision in lockstep with the collaboration approval path.
+        invoice.metadata_hash = Some(new_hash.clone());
+        invoice.version = invoice.version.checked_add(1).expect("invoice version overflow");
+        save_invoice(&env, invoice_id, &invoice);
 
         append_audit_entry(&env, invoice_id, symbol_short!("meta_upd"), &creator);
         events::metadata_updated(&env, invoice_id, &old_hash, &new_hash);
@@ -14471,6 +14586,19 @@ impl SplitContract {
     /// Return the audit log of the invoice, oldest entry first.
     pub fn get_audit_log(env: Env, invoice_id: u64) -> Vec<AuditEntry> {
         get_audit_log(&env, invoice_id)
+    }
+
+    /// Return a bounded page of detailed payment audit records, oldest first.
+    /// The primary payment shards remain the complete ledger; this is an
+    /// indexer-friendly view capped at the most recent 100 records per invoice.
+    pub fn get_payment_audit(
+        env: Env,
+        invoice_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<PaymentAuditEntry> {
+        let _ = load_invoice(&env, invoice_id);
+        get_payment_audit_entries(&env, invoice_id, offset, limit)
     }
 
     /// Issue #681: Return how much `recipient` has already withdrawn from
