@@ -10135,3 +10135,99 @@ fn test_1033_rule_management() {
     assert!(c.try_add_alert_rule(&bad).is_err());
 }
 */
+
+// ---------------------------------------------------------------------------
+// Invoice portal operations (#1241 - #1244)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_invoice_attachment_metadata_is_bounded_and_exportable() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    env.ledger().set_timestamp(1_000);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let invoice_id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 2_000);
+    let digest = BytesN::from_array(&env, &[7; 32]);
+
+    assert_eq!(
+        c.add_invoice_attachment(
+            &creator,
+            &invoice_id,
+            &digest,
+            &String::from_str(&env, "ipfs://invoice-document"),
+            &symbol_short!("pdf"),
+            &1024,
+        ),
+        0
+    );
+    assert_eq!(c.list_invoice_attachments(&invoice_id).len(), 1);
+    assert!(c
+        .try_add_invoice_attachment(
+            &creator,
+            &invoice_id,
+            &digest,
+            &String::from_str(&env, "ipfs://duplicate"),
+            &symbol_short!("pdf"),
+            &1024,
+        )
+        .is_err());
+    assert!(c
+        .try_add_invoice_attachment(
+            &creator,
+            &invoice_id,
+            &BytesN::from_array(&env, &[8; 32]),
+            &String::from_str(&env, "ipfs://oversized"),
+            &symbol_short!("pdf"),
+            &(10 * 1024 * 1024 + 1),
+        )
+        .is_err());
+
+    let export = c.export_invoice(&invoice_id, &InvoiceExportFormat::Json);
+    assert_eq!(export.total_due, 100);
+    assert_eq!(export.recipient_count, 1);
+}
+
+#[test]
+fn test_invoice_term_search_filters_and_sorts() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    env.ledger().set_timestamp(1_000);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let first = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 2_000);
+    let second = make_invoice(&env, &c, &creator, &recipient, 200, &token_id, 3_000);
+    let term = symbol_short!("consult");
+    c.add_invoice_search_term(&creator, &first, &term);
+    c.add_invoice_search_term(&creator, &second, &term);
+
+    let result = c.search_invoices(
+        &term,
+        &OptionalInvoiceStatus::Some(InvoiceStatus::Pending),
+        &2_500,
+        &0,
+        &InvoiceSortOrder::DeadlineDesc,
+        &100,
+    );
+    assert_eq!(result.len(), 1);
+    assert_eq!(result.get(0).unwrap(), second);
+}
+
+#[test]
+fn test_invoice_backed_escrow_reflects_pending_balance() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    env.ledger().set_timestamp(1_000);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let invoice_id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 2_000);
+
+    let created = c.create_escrow_account(&creator, &invoice_id);
+    assert_eq!(created.status, EscrowAccountStatus::Open);
+    assert_eq!(created.balance, 0);
+    assert!(c.try_create_escrow_account(&creator, &invoice_id).is_err());
+
+    let account = c.get_escrow_account(&invoice_id);
+    assert_eq!(account.token, token_id);
+    assert_eq!(account.status, EscrowAccountStatus::Open);
+}

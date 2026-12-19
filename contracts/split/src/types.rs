@@ -2250,6 +2250,73 @@ pub struct PaginatedInvoices {
     pub next_cursor: Vec<InvoiceCursor>,
 }
 
+// ---------------------------------------------------------------------------
+// Invoice portal operations (#1241 - #1244)
+// ---------------------------------------------------------------------------
+
+/// Metadata for a file stored outside Soroban and attached to an invoice.
+///
+/// Contract storage deliberately contains a content digest and locator rather
+/// than file bytes.  This makes an attachment tamper-evident without making a
+/// payer subsidise arbitrary on-chain document storage.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct InvoiceAttachment {
+    pub id: u32,
+    pub content_hash: BytesN<32>,
+    pub uri: String,
+    pub media_type: Symbol,
+    pub size_bytes: u32,
+    pub created_at: u64,
+}
+
+/// A deterministic export row.  Clients render this canonical data as JSON,
+/// CSV, or PDF; the contract never attempts to build a binary document.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct InvoiceExportRecord {
+    pub invoice_id: u64,
+    pub creator: Address,
+    pub status: InvoiceStatus,
+    pub deadline: u64,
+    pub funded: i128,
+    pub total_due: i128,
+    pub funding_token: Address,
+    pub recipient_count: u32,
+}
+
+/// The requested client-side rendering format for an invoice export.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvoiceExportFormat {
+    Json,
+    Csv,
+    Pdf,
+}
+
+/// Lifecycle state of the invoice-backed escrow account view.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EscrowAccountStatus {
+    Open,
+    Released,
+    Refunded,
+    Expired,
+}
+
+/// Stable identity and current balance summary for an invoice escrow.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct EscrowAccount {
+    pub invoice_id: u64,
+    pub creator: Address,
+    pub token: Address,
+    pub balance: i128,
+    pub released: i128,
+    pub status: EscrowAccountStatus,
+    pub created_at: u64,
+}
+
 
 /// Issue #926: Audit record written every time an invoice is cloned.
 #[contracttype]

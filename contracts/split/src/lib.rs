@@ -200,8 +200,9 @@ use types::{
     DisputeOutcome, DisputeRecord, DisputeStatus, EncryptionAlgorithm, EncryptionKey, EncryptionAuditEntry, EncryptionValidation,
     FeeBracket, FeeSplit, FeeTier, FeeWaiver,
     FeeWaiverAction, FeeWaiverAuditEntry, InstalmentPlan,
-    Invoice, InvoiceChangeProposal, InvoiceCore, InvoiceExt, InvoiceExt2, InvoiceExt3, InvoiceHot, InvoiceOptions,
-    InvoiceOptions2, InvoicePayment, InvoiceStats, InvoiceStatus, InvoiceTemplate,
+    EscrowAccount, EscrowAccountStatus, Invoice, InvoiceAttachment, InvoiceChangeProposal, InvoiceCore,
+    InvoiceExportFormat, InvoiceExportRecord, InvoiceExt, InvoiceExt2, InvoiceExt3, InvoiceHot, InvoiceOptions,
+    InvoiceOptions2, InvoicePayment, InvoiceSortOrder, InvoiceStats, InvoiceStatus, InvoiceTemplate,
     InvoiceTemplateRecord, LegacyInvoice, OperationSnapshot, RecipientAuth, RecipientAuthLogEntry, RecipientAuthStatus, OverflowBehavior, OverfundingPolicy, Payment,
     PaymentCertificate, PaymentCommitment, PaymentCondition, PaymentProof, PaymentRecord,
     MultiTokenDistribution, MultiTokenPayment, PendingAdminAction, Permission,
@@ -687,6 +688,23 @@ fn set_created_ledger(env: &Env, id: u64) {
 }
 fn invoice_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("inv"), id)
+}
+
+/// Off-chain file metadata is bounded separately from the invoice record so
+/// adding documents never changes the invoice XDR layout.
+fn invoice_attachments_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("inv_att"), id)
+}
+
+/// Normalised search terms are indexed individually.  The browser is
+/// responsible for tokenising free-form text before calling the contract.
+fn invoice_search_term_key(term: &Symbol) -> (Symbol, Symbol) {
+    (symbol_short!("inv_srch"), term.clone())
+}
+
+/// Escrow accounts are invoice-backed views, not separate token vaults.
+fn escrow_account_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("esc_acc"), id)
 }
 
 /// Issue #942: temporary-storage key for the in-memory `InvoiceExt` cache.
@@ -20868,6 +20886,276 @@ impl SplitContract {
     /// Return query performance metrics.
     pub fn get_query_metrics(env: Env) -> QueryMetrics {
         load_query_metrics(&env)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invoice portal operations (#1241 - #1244)
+// ---------------------------------------------------------------------------
+
+/// A document locator is intentionally small: document bytes remain in the
+/// selected content store, while their digest is committed on-chain.
+const MAX_INVOICE_ATTACHMENTS: u32 = 16;
+const MAX_INVOICE_ATTACHMENT_BYTES: u32 = 10 * 1024 * 1024;
+
+fn can_manage_invoice(invoice: &Invoice, caller: &Address) -> bool {
+    invoice.creator == caller.clone() || invoice.co_creators.contains(caller)
+}
+
+fn invoice_matches_filter(
+    invoice: &Invoice,
+    status: &OptionalInvoiceStatus,
+    deadline_from: u64,
+    deadline_to: u64,
+) -> bool {
+    let status_matches = match status {
+        OptionalInvoiceStatus::None => true,
+        OptionalInvoiceStatus::Some(expected) => invoice.status == expected.clone(),
+    };
+    let after_start = deadline_from == 0 || invoice.deadline >= deadline_from;
+    let before_end = deadline_to == 0 || invoice.deadline <= deadline_to;
+    status_matches && after_start && before_end
+}
+
+fn sort_invoice_ids(env: &Env, ids: &mut Vec<u64>, sort: &InvoiceSortOrder) {
+    // The term index and public response are both capped at 100 entries, so
+    // this bounded insertion sort is predictable and avoids a new unbounded
+    // global invoice scan for every portal query.
+    let len = ids.len();
+    for i in 1..len {
+        let mut j = i;
+        while j > 0 {
+            let left_id = ids.get(j - 1).unwrap();
+            let right_id = ids.get(j).unwrap();
+            let left = load_invoice(env, left_id);
+            let right = load_invoice(env, right_id);
+            let left_total: i128 = left.amounts.iter().sum();
+            let right_total: i128 = right.amounts.iter().sum();
+            let swap = match sort {
+                InvoiceSortOrder::IdAsc => left_id > right_id,
+                InvoiceSortOrder::IdDesc => left_id < right_id,
+                InvoiceSortOrder::DeadlineAsc => {
+                    left.deadline > right.deadline
+                        || (left.deadline == right.deadline && left_id > right_id)
+                }
+                InvoiceSortOrder::DeadlineDesc => {
+                    left.deadline < right.deadline
+                        || (left.deadline == right.deadline && left_id < right_id)
+                }
+                InvoiceSortOrder::FundedAsc => {
+                    left.funded > right.funded
+                        || (left.funded == right.funded && left_total > right_total)
+                        || (left.funded == right.funded && left_total == right_total && left_id > right_id)
+                }
+                InvoiceSortOrder::FundedDesc => {
+                    left.funded < right.funded
+                        || (left.funded == right.funded && left_total < right_total)
+                        || (left.funded == right.funded && left_total == right_total && left_id < right_id)
+                }
+            };
+            if !swap {
+                break;
+            }
+            ids.set(j - 1, right_id);
+            ids.set(j, left_id);
+            j -= 1;
+        }
+    }
+}
+
+#[contractimpl]
+impl SplitContract {
+    /// Attach metadata for an externally stored document to an invoice.
+    ///
+    /// This entrypoint validates bounded metadata only.  It does not accept
+    /// file bytes and therefore cannot turn arbitrary uploads into permanent
+    /// contract storage.
+    pub fn add_invoice_attachment(
+        env: Env,
+        caller: Address,
+        invoice_id: u64,
+        content_hash: BytesN<32>,
+        uri: String,
+        media_type: Symbol,
+        size_bytes: u32,
+    ) -> u32 {
+        require_fn_not_paused(&env, &symbol_short!("attach"));
+        caller.require_auth();
+        assert!(size_bytes > 0 && size_bytes <= MAX_INVOICE_ATTACHMENT_BYTES, "InvalidAmount");
+        assert!(uri.len() > 0, "InvalidArgument");
+
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &caller), "NotAuthorizedCollaborator");
+        assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
+
+        let key = invoice_attachments_key(invoice_id);
+        let mut attachments: Vec<InvoiceAttachment> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        assert!(attachments.len() < MAX_INVOICE_ATTACHMENTS, "BatchLimitExceeded");
+        for attachment in attachments.iter() {
+            assert!(attachment.content_hash != content_hash, "DuplicateAttachment");
+        }
+        let id = attachments.len();
+        attachments.push_back(InvoiceAttachment {
+            id,
+            content_hash,
+            uri,
+            media_type,
+            size_bytes,
+            created_at: env.ledger().timestamp(),
+        });
+        env.storage().persistent().set(&key, &attachments);
+        env.events().publish((symbol_short!("att_add"), invoice_id), id);
+        id
+    }
+
+    /// Return attachment metadata without exposing or downloading file bytes.
+    pub fn list_invoice_attachments(env: Env, invoice_id: u64) -> Vec<InvoiceAttachment> {
+        let _: Invoice = load_invoice(&env, invoice_id);
+        env.storage()
+            .persistent()
+            .get(&invoice_attachments_key(invoice_id))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Add a normalised full-text search term to an invoice's bounded index.
+    /// Clients should lowercase/tokenise a human query and intersect the term
+    /// results locally when more than one term is supplied.
+    pub fn add_invoice_search_term(env: Env, caller: Address, invoice_id: u64, term: Symbol) {
+        caller.require_auth();
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &caller), "NotAuthorizedCollaborator");
+        assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
+
+        let key = invoice_search_term_key(&term);
+        let mut ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(&env));
+        if !ids.contains(&invoice_id) {
+            assert!(ids.len() < MAX_PAGE_LIMIT, "BatchLimitExceeded");
+            ids.push_back(invoice_id);
+            env.storage().persistent().set(&key, &ids);
+        }
+    }
+
+    /// Search a pre-tokenised full-text index, optionally narrowing by status
+    /// and deadline range, and return a bounded deterministic sort order.
+    pub fn search_invoices(
+        env: Env,
+        term: Symbol,
+        status: OptionalInvoiceStatus,
+        deadline_from: u64,
+        deadline_to: u64,
+        sort: InvoiceSortOrder,
+        limit: u32,
+    ) -> Vec<u64> {
+        assert!(deadline_to == 0 || deadline_from == 0 || deadline_from <= deadline_to, "InvalidDeadline");
+        let max = if limit == 0 { 0 } else if limit > MAX_PAGE_LIMIT { MAX_PAGE_LIMIT } else { limit };
+        let indexed: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&invoice_search_term_key(&term))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut result: Vec<u64> = Vec::new(&env);
+        for id in indexed.iter() {
+            if result.len() >= max {
+                break;
+            }
+            let invoice = load_invoice(&env, id);
+            if invoice_matches_filter(&invoice, &status, deadline_from, deadline_to) {
+                result.push_back(id);
+            }
+        }
+        sort_invoice_ids(&env, &mut result, &sort);
+        result
+    }
+
+    /// Return canonical invoice data suitable for JSON, CSV, or PDF rendering.
+    /// The `format` argument records the requested output target while keeping
+    /// binary rendering off-chain and deterministic.
+    pub fn export_invoice(
+        env: Env,
+        invoice_id: u64,
+        format: InvoiceExportFormat,
+    ) -> InvoiceExportRecord {
+        match format {
+            InvoiceExportFormat::Json | InvoiceExportFormat::Csv | InvoiceExportFormat::Pdf => {}
+        }
+        let invoice = load_invoice(&env, invoice_id);
+        InvoiceExportRecord {
+            invoice_id,
+            creator: invoice.creator,
+            status: invoice.status,
+            deadline: invoice.deadline,
+            funded: invoice.funded,
+            total_due: invoice.amounts.iter().sum(),
+            funding_token: invoice.funding_token,
+            recipient_count: invoice.recipients.len(),
+        }
+    }
+
+    /// Create a managed view over the funds held for an invoice.  The account
+    /// shares the split contract's vault; no second custody address is created.
+    pub fn create_escrow_account(env: Env, creator: Address, invoice_id: u64) -> EscrowAccount {
+        require_fn_not_paused(&env, &symbol_short!("escrow"));
+        creator.require_auth();
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &creator), "NotAuthorizedCollaborator");
+        assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
+        let key = escrow_account_key(invoice_id);
+        assert!(!env.storage().persistent().has(&key), "AlreadyExecuted");
+        let account = EscrowAccount {
+            invoice_id,
+            creator: invoice.creator,
+            token: invoice.funding_token,
+            balance: invoice.funded,
+            released: 0,
+            status: EscrowAccountStatus::Open,
+            created_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&key, &account);
+        env.events().publish((symbol_short!("esc_new"), invoice_id), creator);
+        account
+    }
+
+    /// Read the current invoice-derived escrow balance and lifecycle state.
+    pub fn get_escrow_account(env: Env, invoice_id: u64) -> EscrowAccount {
+        let mut account: EscrowAccount = env
+            .storage()
+            .persistent()
+            .get(&escrow_account_key(invoice_id))
+            .expect("escrow account not found");
+        let invoice = load_invoice(&env, invoice_id);
+        match invoice.status {
+            InvoiceStatus::Released | InvoiceStatus::Finalised => {
+                account.status = EscrowAccountStatus::Released;
+                account.released = invoice.funded;
+                account.balance = 0;
+            }
+            InvoiceStatus::Refunded => {
+                account.status = EscrowAccountStatus::Refunded;
+                account.balance = 0;
+            }
+            InvoiceStatus::Expired | InvoiceStatus::Cancelled | InvoiceStatus::Deleted => {
+                account.status = EscrowAccountStatus::Expired;
+                account.balance = 0;
+            }
+            _ => {
+                account.status = EscrowAccountStatus::Open;
+                account.balance = invoice.funded;
+            }
+        }
+        account
+    }
+
+    /// Release an invoice-backed escrow through the established invoice
+    /// release flow, preserving all existing payment and dispute guards.
+    pub fn release_escrow_account(env: Env, creator: Address, invoice_id: u64) {
+        creator.require_auth();
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &creator), "NotAuthorizedCollaborator");
+        Self::release_invoice(env, creator, invoice_id, None);
     }
 }
 
