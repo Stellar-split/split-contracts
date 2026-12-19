@@ -162,6 +162,14 @@ mod contract_lifecycle;
 mod cooperative;
 mod state_pruning;
 mod education_lockup;
+// Issue #1288: Query DSL, filtering and aggregation helpers.
+mod query_engine;
+// Issue #1287: Contract interconnection protocol (directory, envelope, inbox).
+mod contract_interconnect;
+// Issue #1286: Append-only event log with replay and queries.
+mod event_sourcing;
+// Issue #1285: Two-phase commit coordinator for distributed transactions.
+mod two_phase_commit;
 pub mod advance_deposits;
 
 // Issue #1033: Analytics and monitoring for usage tracking and alerts.
