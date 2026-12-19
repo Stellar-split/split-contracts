@@ -176,6 +176,14 @@ pub mod advance_deposits;
 mod analytics;
 mod monitoring;
 mod memory_bound_pow;
+// Issue #1292: Report builder, scheduling and CSV/JSON export helpers.
+mod reporting_engine;
+// Issue #1291: Fixed-point model scoring (linear model, normalization, sigmoid).
+mod ml_prediction;
+// Issue #1290: Business-logic hook table with priorities and error policies.
+mod business_hooks;
+// Issue #1289: Ecosystem protocol registry, standard compliance and version compatibility.
+mod ecosystem_registry;
 
 // Issue #1011: Enhanced emergency pause mechanism.
 pub mod emergency_pause;
