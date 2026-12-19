@@ -80,6 +80,7 @@ const MAX_INVOICE_NOTE_BYTES: u32 = 1_024;
 mod constants;
 mod error;
 mod payment_schedule_optimizer;
+mod payment_orchestration;
 // Issue #1219: Event filtering and query capabilities for invoice events.
 mod invoice_event_filtering;
 // Issue #1220: Comprehensive contract state validation.
@@ -202,11 +203,13 @@ use types::{
     Invoice, InvoiceChangeProposal, InvoiceCore, InvoiceExt, InvoiceExt2, InvoiceExt3, InvoiceHot, InvoiceOptions,
     InvoiceOptions2, InvoicePayment, InvoiceStats, InvoiceStatus, InvoiceTemplate,
     InvoiceTemplateRecord, LegacyInvoice, OperationSnapshot, RecipientAuth, RecipientAuthLogEntry, RecipientAuthStatus, OverflowBehavior, OverfundingPolicy, Payment,
-    PaymentCertificate, PaymentCommitment, PaymentProof, PaymentRecord, PendingAdminAction, Permission,
+    PaymentCertificate, PaymentCommitment, PaymentCondition, PaymentProof, PaymentRecord,
+    MultiTokenDistribution, MultiTokenPayment, PendingAdminAction, Permission,
     ProtocolFeeConfig, QueuedAction, QueryMetrics, RbacAuditEntry, RoleAssignment, AccessAnalytics,
     RebateTier, Recipient, RepScore, ResolveAction,
     ResolveRule, ReversibleOp, ReversibleOpKind, ReversibleOpStatus, Role, SimulateReleaseResult, SplitRule, SubscriptionParams, TimelockAction,
-    Tombstone, Tranche, TransferRecord, TreasuryRecord, UpgradeProposal,
+    Tombstone, Tranche, TransferRecord, TreasuryRecord, UpgradeProposal, WaterfallRecipient,
+    WaterfallState,
 };
 
 // ---------------------------------------------------------------------------
@@ -17168,6 +17171,179 @@ impl SplitContract {
                 hash.into()
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issues #1225–#1228: payment orchestration
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Preview the exact fee and recipient payouts for every token leg without
+    /// moving funds. The payer's current SEP-41 balance is validated for every
+    /// token so a successful preview is a meaningful preflight check.
+    pub fn preview_multi_token_distribution(
+        env: Env,
+        payer: Address,
+        recipients: Vec<Address>,
+        shares_bps: Vec<u32>,
+        payments: Vec<MultiTokenPayment>,
+    ) -> Vec<MultiTokenDistribution> {
+        payment_orchestration::plan_multi_token_distribution(
+            &env,
+            &payer,
+            &recipients,
+            &shares_bps,
+            &payments,
+        )
+        .unwrap_or_else(|error| panic_with_error!(&env, error))
+    }
+
+    /// Settle multiple token assets in one transaction. Fees are paid to
+    /// `fee_recipient` per token and the net amount is split by `shares_bps`.
+    /// All input and balance checks happen before the first transfer.
+    pub fn distribute_multi_token_payment(
+        env: Env,
+        payer: Address,
+        recipients: Vec<Address>,
+        shares_bps: Vec<u32>,
+        payments: Vec<MultiTokenPayment>,
+        fee_recipient: Address,
+    ) -> Vec<MultiTokenDistribution> {
+        require_not_paused(&env);
+        payer.require_auth();
+        let plan = payment_orchestration::plan_multi_token_distribution(
+            &env,
+            &payer,
+            &recipients,
+            &shares_bps,
+            &payments,
+        )
+        .unwrap_or_else(|error| panic_with_error!(&env, error));
+        payment_orchestration::execute_multi_token_distribution(
+            &env,
+            &payer,
+            &recipients,
+            &fee_recipient,
+            &plan,
+        );
+        plan
+    }
+
+    /// Execute a priority waterfall for one token and retain its final state
+    /// for audit and retry diagnostics. Lower priority values are paid first;
+    /// the optional fallback recipient receives the remainder.
+    pub fn execute_payment_waterfall(
+        env: Env,
+        payer: Address,
+        waterfall_id: u64,
+        token_address: Address,
+        amount: i128,
+        fee_bps: u32,
+        fee_recipient: Address,
+        recipients: Vec<WaterfallRecipient>,
+    ) -> WaterfallState {
+        require_not_paused(&env);
+        payer.require_auth();
+        if payment_orchestration::waterfall_state_exists(&env, &payer, waterfall_id) {
+            panic_with_error!(&env, ContractError::AlreadyExecuted);
+        }
+        if token::Client::new(&env, &token_address).balance(&payer) < amount {
+            panic_with_error!(&env, ContractError::FundingInsufficient);
+        }
+        let fee = payment_orchestration::fee_for(amount, fee_bps)
+            .unwrap_or_else(|error| panic_with_error!(&env, error));
+        let net = amount
+            .checked_sub(fee)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::ArithmeticOverflow));
+        let (payouts, remainder) = payment_orchestration::plan_waterfall(&env, net, &recipients)
+            .unwrap_or_else(|error| panic_with_error!(&env, error));
+
+        let client = token::Client::new(&env, &token_address);
+        if fee > 0 {
+            client.transfer(&payer, &fee_recipient, &fee);
+        }
+        for i in 0..recipients.len() {
+            let payout = payouts.get(i).unwrap();
+            if payout > 0 {
+                client.transfer(&payer, &recipients.get(i).unwrap().recipient, &payout);
+            }
+        }
+
+        let state = WaterfallState {
+            waterfall_id,
+            token: token_address,
+            gross: amount,
+            fee,
+            distributed: net - remainder,
+            remainder,
+            completed: remainder == 0,
+            payouts,
+        };
+        payment_orchestration::save_waterfall_state(&env, &payer, &state);
+        env.events().publish(
+            (symbol_short!("wf_exec"), payer.clone(), waterfall_id),
+            (state.gross, state.fee, state.distributed, state.remainder),
+        );
+        state
+    }
+
+    /// Return the last recorded state for one payer-owned waterfall.
+    pub fn get_payment_waterfall_state(
+        env: Env,
+        payer: Address,
+        waterfall_id: u64,
+    ) -> Option<WaterfallState> {
+        payment_orchestration::get_waterfall_state(&env, &payer, waterfall_id)
+    }
+
+    /// Whether a conditional payment would execute at the current ledger.
+    pub fn check_payment_condition(
+        env: Env,
+        payer: Address,
+        token_address: Address,
+        condition: PaymentCondition,
+    ) -> bool {
+        payment_orchestration::condition_matches(&env, &payer, &token_address, &condition)
+            .unwrap_or_else(|error| panic_with_error!(&env, error))
+    }
+
+    /// Transfer only when `condition` holds. A skipped payment returns `false`
+    /// and emits `cond_skip`; an executed payment returns `true` and emits
+    /// `cond_pay`. Both event forms carry the same token, target and amount.
+    pub fn execute_conditional_payment(
+        env: Env,
+        payer: Address,
+        token_address: Address,
+        target: Address,
+        amount: i128,
+        condition: PaymentCondition,
+    ) -> bool {
+        require_not_paused(&env);
+        payer.require_auth();
+        if amount <= 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        let ready = payment_orchestration::condition_matches(
+            &env,
+            &payer,
+            &token_address,
+            &condition,
+        )
+        .unwrap_or_else(|error| panic_with_error!(&env, error));
+        if !ready {
+            env.events().publish(
+                (symbol_short!("cond_skip"), token_address),
+                (payer, target, amount),
+            );
+            return false;
+        }
+        token::Client::new(&env, &token_address).transfer(&payer, &target, &amount);
+        env.events().publish(
+            (symbol_short!("cond_pay"), token_address),
+            (payer, target, amount),
+        );
+        true
     }
 }
 

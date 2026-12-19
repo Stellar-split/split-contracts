@@ -107,11 +107,12 @@ get_invoice(env: Env, invoice_id: u64) -> Invoice
 
 Returns the full invoice struct.
 
-### Invoice lifecycle controls
+### Payment orchestration
 
-Expiry, custom recipient percentages, display memo/note metadata, and
-creator-authorized recipient management are documented in
-[`docs/ISSUE_1237_1240_INVOICE_LIFECYCLE_CONTROLS.md`](docs/ISSUE_1237_1240_INVOICE_LIFECYCLE_CONTROLS.md).
+The split contract also supports bounded multi-token distributions, priority
+waterfalls, conditional direct payments, and persisted invoice payment batches.
+See [payment orchestration](docs/ISSUE_1225_1228_PAYMENT_ORCHESTRATION.md) for
+the API semantics, validation order, emitted events, and batch lifecycle.
 
 ## Testnet Contract Address
 
