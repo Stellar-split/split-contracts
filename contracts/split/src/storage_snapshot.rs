@@ -134,11 +134,19 @@ fn storage_key_snapshot() {
 
     // (Symbol, u64)
     keys.push(("invoice_key", hex_xdr(&env, invoice_key(1))));
+    keys.push((
+        "invoice_memo_text_key",
+        hex_xdr(&env, invoice_memo_text_key(1)),
+    ));
     keys.push(("invoice_ext_key", hex_xdr(&env, invoice_ext_key(1))));
     keys.push(("invoice_ext2_key", hex_xdr(&env, invoice_ext2_key(1))));
     keys.push(("invoice_compact_key", hex_xdr(&env, invoice_compact_key(1))));
     keys.push(("invoice_hot_key", hex_xdr(&env, invoice_hot_key(1))));
     keys.push(("audit_log_key", hex_xdr(&env, audit_log_key(1))));
+    keys.push((
+        "payment_audit_key",
+        hex_xdr(&env, payment_audit_key(1)),
+    ));
     keys.push(("archive_marker_key", hex_xdr(&env, archive_marker_key(1))));
     keys.push(("created_ledger_key", hex_xdr(&env, created_ledger_key(1))));
     keys.push((

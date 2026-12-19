@@ -180,6 +180,21 @@ pub struct InvoicePayment {
     pub amount: i128,
 }
 
+/// A bounded, queryable payment audit record.  Unlike the compact invoice
+/// audit entry this includes the token and accounting result needed by an
+/// indexer to reconcile a payment without replaying every payment shard.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PaymentAuditEntry {
+    pub payer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub funded_after: i128,
+    pub action: Symbol,
+    pub ledger: u32,
+    pub timestamp: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct Bid {
@@ -245,6 +260,72 @@ pub struct Payment {
     pub donate_on_failure: bool,
     pub ledger: u32,
     pub timestamp: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Payment orchestration
+// ---------------------------------------------------------------------------
+
+/// One token leg in a multi-token distribution.
+///
+/// Every leg is settled directly from the payer to the fee recipient and
+/// split recipients; the split contract never takes custody of these funds.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MultiTokenPayment {
+    pub token: Address,
+    pub amount: i128,
+    pub fee_bps: u32,
+}
+
+/// The deterministic result for one [`MultiTokenPayment`] leg.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MultiTokenDistribution {
+    pub token: Address,
+    pub gross: i128,
+    pub fee: i128,
+    pub net: i128,
+    /// Amount paid to each recipient, in the input recipient order.
+    pub payouts: Vec<i128>,
+}
+
+/// A recipient in a sequential waterfall distribution.
+///
+/// Lower priority values are paid first. A single fallback recipient, if
+/// present, receives whatever remains after all capped recipients are paid.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct WaterfallRecipient {
+    pub recipient: Address,
+    pub priority: u32,
+    pub cap: i128,
+    pub fallback: bool,
+}
+
+/// Persisted result of a waterfall execution, keyed by payer and caller-supplied
+/// waterfall id. It is an audit record, not a custody balance.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct WaterfallState {
+    pub waterfall_id: u64,
+    pub token: Address,
+    pub gross: i128,
+    pub fee: i128,
+    pub distributed: i128,
+    pub remainder: i128,
+    pub completed: bool,
+    pub payouts: Vec<i128>,
+}
+
+/// Condition evaluated immediately before a direct conditional payment.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PaymentCondition {
+    Always,
+    LedgerAtLeast(u32),
+    LedgerBefore(u32),
+    PayerBalanceAtLeast(i128),
 }
 
 /// Issue #449: Multi-phase invoice state machine.
@@ -2182,6 +2263,73 @@ pub struct PaginatedInvoices {
     /// page. A `Vec` rather than `Option` because the SDK cannot encode
     /// `Option<custom struct>` fields in test builds.
     pub next_cursor: Vec<InvoiceCursor>,
+}
+
+// ---------------------------------------------------------------------------
+// Invoice portal operations (#1241 - #1244)
+// ---------------------------------------------------------------------------
+
+/// Metadata for a file stored outside Soroban and attached to an invoice.
+///
+/// Contract storage deliberately contains a content digest and locator rather
+/// than file bytes.  This makes an attachment tamper-evident without making a
+/// payer subsidise arbitrary on-chain document storage.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct InvoiceAttachment {
+    pub id: u32,
+    pub content_hash: BytesN<32>,
+    pub uri: String,
+    pub media_type: Symbol,
+    pub size_bytes: u32,
+    pub created_at: u64,
+}
+
+/// A deterministic export row.  Clients render this canonical data as JSON,
+/// CSV, or PDF; the contract never attempts to build a binary document.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct InvoiceExportRecord {
+    pub invoice_id: u64,
+    pub creator: Address,
+    pub status: InvoiceStatus,
+    pub deadline: u64,
+    pub funded: i128,
+    pub total_due: i128,
+    pub funding_token: Address,
+    pub recipient_count: u32,
+}
+
+/// The requested client-side rendering format for an invoice export.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvoiceExportFormat {
+    Json,
+    Csv,
+    Pdf,
+}
+
+/// Lifecycle state of the invoice-backed escrow account view.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EscrowAccountStatus {
+    Open,
+    Released,
+    Refunded,
+    Expired,
+}
+
+/// Stable identity and current balance summary for an invoice escrow.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct EscrowAccount {
+    pub invoice_id: u64,
+    pub creator: Address,
+    pub token: Address,
+    pub balance: i128,
+    pub released: i128,
+    pub status: EscrowAccountStatus,
+    pub created_at: u64,
 }
 
 

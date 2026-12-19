@@ -73,12 +73,14 @@ const ORACLE_RATE_SCALE: i128 = 1_000_000;
 /// the test suite (~200 recipients, ~15KB) so it only trips on genuinely unbounded
 /// growth; admins can tighten it via `set_invoice_storage_quota`.
 const DEFAULT_INVOICE_STORAGE_QUOTA: u64 = 65_536;
+/// Bounded human-readable metadata retained on-chain for an invoice.
+const MAX_INVOICE_MEMO_BYTES: u32 = 128;
+const MAX_INVOICE_NOTE_BYTES: u32 = 1_024;
 
 mod constants;
 mod error;
 mod payment_schedule_optimizer;
-/// Bounded retry and state-transition rules for failed recipient payouts.
-pub mod payment_lifecycle;
+mod payment_orchestration;
 // Issue #1219: Event filtering and query capabilities for invoice events.
 mod invoice_event_filtering;
 // Issue #1220: Comprehensive contract state validation.
@@ -198,14 +200,17 @@ use types::{
     DisputeOutcome, DisputeRecord, DisputeStatus, EncryptionAlgorithm, EncryptionKey, EncryptionAuditEntry, EncryptionValidation,
     FeeBracket, FeeSplit, FeeTier, FeeWaiver,
     FeeWaiverAction, FeeWaiverAuditEntry, InstalmentPlan,
-    Invoice, InvoiceChangeProposal, InvoiceCore, InvoiceExt, InvoiceExt2, InvoiceExt3, InvoiceHot, InvoiceOptions,
-    InvoiceOptions2, InvoicePayment, InvoiceStats, InvoiceStatus, InvoiceTemplate,
+    EscrowAccount, EscrowAccountStatus, Invoice, InvoiceAttachment, InvoiceChangeProposal, InvoiceCore,
+    InvoiceExportFormat, InvoiceExportRecord, InvoiceExt, InvoiceExt2, InvoiceExt3, InvoiceHot, InvoiceOptions,
+    InvoiceOptions2, InvoicePayment, InvoiceSortOrder, InvoiceStats, InvoiceStatus, InvoiceTemplate,
     InvoiceTemplateRecord, LegacyInvoice, OperationSnapshot, RecipientAuth, RecipientAuthLogEntry, RecipientAuthStatus, OverflowBehavior, OverfundingPolicy, Payment,
-    PaymentCertificate, PaymentCommitment, PaymentProof, PaymentRecord, PendingAdminAction, Permission,
+    PaymentCertificate, PaymentCommitment, PaymentCondition, PaymentProof, PaymentRecord,
+    MultiTokenDistribution, MultiTokenPayment, PendingAdminAction, Permission,
     ProtocolFeeConfig, QueuedAction, QueryMetrics, RbacAuditEntry, RoleAssignment, AccessAnalytics,
     RebateTier, Recipient, RepScore, ResolveAction,
     ResolveRule, ReversibleOp, ReversibleOpKind, ReversibleOpStatus, Role, SimulateReleaseResult, SplitRule, SubscriptionParams, TimelockAction,
-    Tombstone, Tranche, TransferRecord, TreasuryRecord, UpgradeProposal,
+    Tombstone, Tranche, TransferRecord, TreasuryRecord, UpgradeProposal, WaterfallRecipient,
+    WaterfallState,
 };
 
 // ---------------------------------------------------------------------------
@@ -685,6 +690,23 @@ fn invoice_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("inv"), id)
 }
 
+/// Off-chain file metadata is bounded separately from the invoice record so
+/// adding documents never changes the invoice XDR layout.
+fn invoice_attachments_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("inv_att"), id)
+}
+
+/// Normalised search terms are indexed individually.  The browser is
+/// responsible for tokenising free-form text before calling the contract.
+fn invoice_search_term_key(term: &Symbol) -> (Symbol, Symbol) {
+    (symbol_short!("inv_srch"), term.clone())
+}
+
+/// Escrow accounts are invoice-backed views, not separate token vaults.
+fn escrow_account_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("esc_acc"), id)
+}
+
 /// Issue #942: temporary-storage key for the in-memory `InvoiceExt` cache.
 /// Holds a `Map<u64, InvoiceExt>` so a single read/write covers all invoices
 /// touched within one invocation. Temporary storage is cleared automatically
@@ -743,6 +765,11 @@ fn invoice_hot_key(id: u64) -> (Symbol, u64) {
 }
 fn audit_log_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("log"), id)
+}
+/// Per-invoice payment audit records, stored separately from the compact
+/// action log so payment metadata can be queried without changing Invoice XDR.
+fn payment_audit_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("pay_aud"), id)
 }
 fn subscription_params_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("sub"), id)
@@ -1133,6 +1160,11 @@ fn slippage_tolerance_key(invoice_id: u64) -> (Symbol, u64) {
 /// Issue #451: per-invoice required memo hash.
 fn required_memo_hash_key(invoice_id: u64) -> (Symbol, u64) {
     (symbol_short!("req_memo"), invoice_id)
+}
+
+/// Human-readable creator memo; distinct from the payment-matching memo hash.
+fn invoice_memo_text_key(invoice_id: u64) -> (Symbol, u64) {
+    (symbol_short!("inv_memo"), invoice_id)
 }
 
 /// Issue #452: per-invoice tags.
@@ -1604,27 +1636,51 @@ fn validate_milestones(env: &Env, milestones: &Vec<u32>) {
     let _ = env;
 }
 
-/// Validate that `ratios` is non-empty, each element is strictly less than
-/// `denominator`, and their sum equals exactly `denominator`.
+/// Validate that `ratios` is non-empty, contains only positive shares no
+/// greater than `denominator`, and sums exactly to `denominator`.
 ///
 /// Returns `Ok(())` on success, or:
 /// - [`ContractError::EmptyRecipientList`] when the slice is empty.
-/// - [`ContractError::InvalidRatio`] when any ratio >= denominator or the sum differs.
+/// - [`ContractError::InvalidRatio`] when the denominator is invalid, any
+///   share is invalid, or the sum differs.
 pub(crate) fn validate_ratios(ratios: &Vec<u32>, denominator: u64) -> Result<(), ContractError> {
     if ratios.is_empty() {
         return Err(ContractError::EmptyRecipientList);
     }
+    if denominator == 0 || denominator > u32::MAX as u64 {
+        return Err(ContractError::InvalidRatio);
+    }
     let denom = denominator as u32;
     for r in ratios.iter() {
-        if r >= denom {
+        if r == 0 || r > denom {
             return Err(ContractError::InvalidRatio);
         }
     }
-    let sum: u32 = ratios.iter().fold(0u32, |acc, r| acc.saturating_add(r));
-    if sum != denom {
+    let sum: u64 = ratios.iter().fold(0u64, |acc, r| acc.saturating_add(r as u64));
+    if sum != denominator {
         return Err(ContractError::InvalidRatio);
     }
     Ok(())
+}
+
+/// Convert a validated invoice percentage schedule into deterministic integer
+/// payouts. Keeping this in one place prevents release, retry, and claim
+/// paths from applying a ratio to an already-recipient-specific amount.
+fn custom_percentage_payouts(env: &Env, invoice: &Invoice, total: i128) -> Vec<i128> {
+    assert!(!invoice.ratios.is_empty(), "custom percentages are not configured");
+    assert!(
+        invoice.ratios.len() == invoice.recipients.len(),
+        "ratios length must match recipients"
+    );
+    if let Err(e) = validate_ratios(&invoice.ratios, invoice.ratio_denominator) {
+        env.panic_with_error(e);
+    }
+    let mut weights = Vec::new(env);
+    for ratio in invoice.ratios.iter() {
+        weights.push_back(ratio as i128);
+    }
+    calc::distribute_with_remainder(env, total, &weights, invoice.ratio_denominator as i128)
+        .unwrap_or_else(|e| env.panic_with_error(e))
 }
 
 /// Issue #519: enforce the allowed invoice status transitions.
@@ -1679,6 +1735,7 @@ pub(crate) fn transition_status(
     }
     invoice.status = to;
     events::invoice_state_changed(env, invoice_id, Some(&from), &invoice.status, actor);
+    append_audit_entry(env, invoice_id, symbol_short!("st_chg"), actor);
 }
 
 /// Issue #299: Update creator stats on invoice creation.
@@ -2217,7 +2274,7 @@ fn maybe_archive_invoice(env: &Env, id: u64) {
         .or_else(|| env.storage().instance().get(&invoice_key(id)))
         .unwrap_or_else(|| panic!("invoice not found"));
 
-    if core.status != InvoiceStatus::Released && core.status != InvoiceStatus::Refunded {
+    if !invoice_is_archivable(&core) {
         return;
     }
 
@@ -2246,6 +2303,15 @@ fn maybe_archive_invoice(env: &Env, id: u64) {
     archive_invoice_storage(env, id, &core);
     record_archived(env, id, None);
     events::invoice_archived(env, id);
+}
+
+/// Terminal invoices are archival candidates. An expired invoice is safe to
+/// archive only before any funds arrive; funded expiry must retain its payment
+/// information until the grace/refund path has settled it.
+fn invoice_is_archivable(core: &InvoiceCore) -> bool {
+    core.status == InvoiceStatus::Released
+        || core.status == InvoiceStatus::Refunded
+        || (core.status == InvoiceStatus::Expired && core.funded == 0)
 }
 
 fn load_invoice(env: &Env, id: u64) -> Invoice {
@@ -2640,6 +2706,58 @@ fn append_audit_entry(env: &Env, id: u64, action: Symbol, actor: &Address) {
     } else {
         env.storage().persistent().set(&audit_log_key(id), &log);
     }
+}
+
+/// Maximum payment records retained per invoice.  Payments are also preserved
+/// in the sharded payment ledger; this bounded index exists solely for cheap
+/// audit queries and never becomes the source of truth for balances.
+const MAX_PAYMENT_AUDIT_ENTRIES: u32 = 100;
+
+fn append_payment_audit(
+    env: &Env,
+    invoice_id: u64,
+    payer: &Address,
+    token: &Address,
+    amount: i128,
+    funded_after: i128,
+    action: Symbol,
+) {
+    let key = payment_audit_key(invoice_id);
+    let mut entries: Vec<PaymentAuditEntry> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    entries.push_back(PaymentAuditEntry {
+        payer: payer.clone(),
+        token: token.clone(),
+        amount,
+        funded_after,
+        action,
+        ledger: env.ledger().sequence(),
+        timestamp: env.ledger().timestamp(),
+    });
+    if entries.len() > MAX_PAYMENT_AUDIT_ENTRIES {
+        entries.remove(0);
+    }
+    env.storage().persistent().set(&key, &entries);
+}
+
+fn get_payment_audit_entries(env: &Env, invoice_id: u64, offset: u32, limit: u32) -> Vec<PaymentAuditEntry> {
+    const MAX_QUERY_LIMIT: u32 = 50;
+    let entries: Vec<PaymentAuditEntry> = env
+        .storage()
+        .persistent()
+        .get(&payment_audit_key(invoice_id))
+        .unwrap_or_else(|| Vec::new(env));
+    let capped_limit = if limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { limit };
+    let mut result = Vec::new(env);
+    let mut index = offset;
+    while index < entries.len() && result.len() < capped_limit {
+        result.push_back(entries.get(index).unwrap());
+        index += 1;
+    }
+    result
 }
 
 fn notify_invoice(
@@ -4027,6 +4145,10 @@ impl SplitContract {
         check_not_paused(&env);
         old_address.require_auth();
 
+        if let Err(e) = validation::validate_recipient_address(&env, &new_address) {
+            env.panic_with_error(e);
+        }
+
         let mut invoice = load_invoice(&env, invoice_id);
         assert!(invoice.status == InvoiceStatus::Pending, "InvoiceNotPending");
 
@@ -4037,6 +4159,7 @@ impl SplitContract {
                 new_recipients.push_back(new_address.clone());
                 found = true;
             } else {
+                assert!(r != new_address, "RecipientAlreadyExists");
                 new_recipients.push_back(r);
             }
         }
@@ -4044,6 +4167,7 @@ impl SplitContract {
 
         invoice.recipients = new_recipients;
         save_invoice(&env, invoice_id, &invoice);
+        invalidate_invoice_ext_cache(&env, invoice_id);
 
         env.storage().persistent().set(
             &types::RecipientAddress(invoice_id, old_address.clone()),
@@ -4547,6 +4671,13 @@ impl SplitContract {
         caller.require_auth();
         let invoice = load_invoice(&env, invoice_id);
         assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(
+            new_deadline.is_some() || new_metadata_hash.is_some(),
+            "amendment must change at least one field"
+        );
+        if let Some(deadline) = new_deadline {
+            assert!(deadline > env.ledger().timestamp(), "new deadline must be in the future");
+        }
         let is_authorized = invoice.creator == caller || invoice.co_creators.iter().any(|c| c == caller);
         assert!(is_authorized, "{}", ContractError::NotAuthorizedCollaborator as u32);
 
@@ -4604,6 +4735,7 @@ impl SplitContract {
             if let Some(hash) = proposal.new_metadata_hash.clone() {
                 invoice.metadata_hash = Some(hash);
             }
+            invoice.version = invoice.version.checked_add(1).expect("invoice version overflow");
             proposal.executed = true;
             save_invoice(&env, invoice_id, &invoice);
             append_audit_entry(&env, invoice_id, symbol_short!("chg_appl"), &caller);
@@ -4617,6 +4749,13 @@ impl SplitContract {
     /// change proposal for an invoice, if any has ever been submitted.
     pub fn get_invoice_change_proposal(env: Env, invoice_id: u64) -> Option<InvoiceChangeProposal> {
         env.storage().persistent().get(&change_proposal_key(invoice_id))
+    }
+
+    /// Return whether the invoice's current state may move to `target`.
+    /// Mutating entrypoints remain responsible for their role-specific guards.
+    pub fn can_transition_invoice_status(env: Env, invoice_id: u64, target: InvoiceStatus) -> bool {
+        let invoice = load_invoice(&env, invoice_id);
+        valid_transition(invoice.status, target)
     }
 
     /// Dynamically adjust an invoice's smart split rules before any funds
@@ -5011,7 +5150,7 @@ impl SplitContract {
         require_not_paused(&env);
         creator.require_auth();
 
-        let invoice = load_invoice(&env, invoice_id);
+        let mut invoice = load_invoice(&env, invoice_id);
         assert!(
             invoice.creator == creator,
             "only creator can modify whitelist"
@@ -6267,6 +6406,10 @@ impl SplitContract {
 
         // Validate split ratios (if provided) before any storage is touched.
         if !options.ratios.is_empty() {
+            assert!(
+                options.ratios.len() == recipients.len(),
+                "ratios length must match recipients"
+            );
             let denominator = options.ext.ratio_denominator.max(1);
             if let Err(e) = validate_ratios(&options.ratios, denominator) {
                 env.panic_with_error(e);
@@ -6405,6 +6548,19 @@ impl SplitContract {
         // See `create_invoice` — captured before `options` is consumed.
         let cosigners = options.cosigners.clone();
         let cosigner_threshold = options.cosigner_threshold;
+
+        // Keep the recipient-token creation path subject to the same custom
+        // percentage validation as `create_invoice`.
+        if !options.ratios.is_empty() {
+            assert!(
+                options.ratios.len() == recipient_addrs.len(),
+                "ratios length must match recipients"
+            );
+            let denominator = options.ext.ratio_denominator.max(1);
+            if let Err(e) = validate_ratios(&options.ratios, denominator) {
+                env.panic_with_error(e);
+            }
+        }
 
         let id = Self::_create_invoice_inner(
             &env,
@@ -8866,6 +9022,15 @@ impl SplitContract {
             .set(&credit_key(payer), &(credit + 1));
 
         append_audit_entry(env, invoice_id, symbol_short!("pay"), payer);
+        append_payment_audit(
+            env,
+            invoice_id,
+            payer,
+            &funding_token_for(&invoice),
+            credited_amount,
+            invoice.funded,
+            symbol_short!("pay"),
+        );
         events::payment_received(env, invoice_id, payer, credited_amount, &funding_token_for(&invoice));
         // Issue #333: emit milestone events for any thresholds crossed by this payment.
         {
@@ -9101,6 +9266,15 @@ impl SplitContract {
             .set(&cumulative_key, &(cumulative + credited_amount));
 
         append_audit_entry(&env, invoice_id, symbol_short!("pay_tok"), &payer);
+        append_payment_audit(
+            &env,
+            invoice_id,
+            &payer,
+            &invoice_token,
+            credited_amount,
+            invoice.funded,
+            symbol_short!("pay_tok"),
+        );
         events::payment_received(&env, invoice_id, &payer, credited_amount, &funding_token_for(&invoice));
         check_and_emit_funding_checkpoints(&env, invoice_id, invoice.funded, total);
         Self::record_invoice_rate_limit(&env, invoice_id, &payer);
@@ -9209,6 +9383,15 @@ impl SplitContract {
             .set(&cumulative_key, &(cumulative + converted));
 
         append_audit_entry(&env, invoice_id, symbol_short!("brdg_pay"), &payer);
+        append_payment_audit(
+            &env,
+            invoice_id,
+            &payer,
+            &invoice_token,
+            converted,
+            invoice.funded,
+            symbol_short!("brdg_pay"),
+        );
         events::payment_received(&env, invoice_id, &payer, converted, &invoice_token);
         check_and_emit_funding_checkpoints(&env, invoice_id, invoice.funded, total);
         Self::record_invoice_rate_limit(&env, invoice_id, &payer);
@@ -9340,6 +9523,15 @@ impl SplitContract {
                 .set(&cumulative_key, &(cumulative + p.amount));
 
             append_audit_entry(env, p.invoice_id, action.clone(), payer);
+            append_payment_audit(
+                env,
+                p.invoice_id,
+                payer,
+                &shared_token,
+                p.amount,
+                inv.funded,
+                action.clone(),
+            );
             events::payment_received(env, p.invoice_id, payer, p.amount, &shared_token);
 
             let inv_total: i128 = inv.amounts.iter().sum();
@@ -10408,7 +10600,7 @@ impl SplitContract {
         require_not_paused(&env);
         creator.require_auth();
 
-        let invoice = load_invoice(&env, invoice_id);
+        let mut invoice = load_invoice(&env, invoice_id);
         assert!(
             invoice.creator == creator,
             "only creator can update metadata hash"
@@ -10426,6 +10618,12 @@ impl SplitContract {
         env.storage()
             .persistent()
             .set(&metadata_hash_key(invoice_id), &new_hash);
+
+        // Direct metadata updates are amendments too. Keep the visible invoice
+        // revision in lockstep with the collaboration approval path.
+        invoice.metadata_hash = Some(new_hash.clone());
+        invoice.version = invoice.version.checked_add(1).expect("invoice version overflow");
+        save_invoice(&env, invoice_id, &invoice);
 
         append_audit_entry(&env, invoice_id, symbol_short!("meta_upd"), &creator);
         events::metadata_updated(&env, invoice_id, &old_hash, &new_hash);
@@ -10789,6 +10987,116 @@ impl SplitContract {
             .set(&required_memo_hash_key(invoice_id), &memo_hash);
     }
 
+    /// Store a short, human-readable memo for an invoice. This is display
+    /// metadata only; payment matching continues to use `set_invoice_memo`'s
+    /// fixed-size hash so free-form text can never affect settlement checks.
+    pub fn set_invoice_display_memo(
+        env: Env,
+        caller: Address,
+        invoice_id: u64,
+        memo: String,
+    ) {
+        require_not_paused(&env);
+        caller.require_auth();
+        assert!(memo.len() <= MAX_INVOICE_MEMO_BYTES, "memo exceeds maximum length");
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(
+            invoice.creator == caller || invoice.co_creators.iter().any(|c| c == caller),
+            "only a creator can set memo"
+        );
+        if memo.len() == 0 {
+            env.storage().persistent().remove(&invoice_memo_text_key(invoice_id));
+        } else {
+            env.storage().persistent().set(&invoice_memo_text_key(invoice_id), &memo);
+        }
+        append_audit_entry(&env, invoice_id, symbol_short!("set_memo"), &caller);
+    }
+
+    /// Return the optional display memo. It is deliberately separate from the
+    /// payment memo hash exposed through the settlement API.
+    pub fn get_invoice_display_memo(env: Env, invoice_id: u64) -> Option<String> {
+        env.storage().persistent().get(&invoice_memo_text_key(invoice_id))
+    }
+
+    /// Configure exact custom recipient percentages before funding begins.
+    /// Percentages use `denominator` units (normally 10_000 basis points) and
+    /// must be parallel to the recipient list. The setting is locked once a
+    /// payer has funded the invoice, preventing a post-payment reallocation.
+    pub fn set_invoice_custom_percentages(
+        env: Env,
+        caller: Address,
+        invoice_id: u64,
+        ratios: Vec<u32>,
+        denominator: u64,
+    ) {
+        require_not_paused(&env);
+        caller.require_auth();
+        let mut invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.creator == caller, "only creator can update percentages");
+        assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(invoice.funded == 0, "{}", ContractError::SplitRatioLocked as u32);
+        assert!(ratios.len() == invoice.recipients.len(), "ratios length must match recipients");
+        if let Err(e) = validate_ratios(&ratios, denominator) {
+            env.panic_with_error(e);
+        }
+        invoice.ratios = ratios;
+        invoice.ratio_denominator = denominator;
+        save_invoice(&env, invoice_id, &invoice);
+        append_audit_entry(&env, invoice_id, symbol_short!("set_ratio"), &caller);
+        events::split_adjusted(&env, invoice_id, &caller);
+    }
+
+    /// Remove a custom percentage schedule before funding begins. This is
+    /// intentionally explicit: recipient management cannot silently change a
+    /// payout schedule that a creator configured earlier.
+    pub fn clear_invoice_custom_percentages(env: Env, caller: Address, invoice_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        let mut invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.creator == caller, "only creator can update percentages");
+        assert!(invoice.status == InvoiceStatus::Pending, "invoice is not pending");
+        assert!(invoice.funded == 0, "{}", ContractError::SplitRatioLocked as u32);
+        invoice.ratios = Vec::new(&env);
+        invoice.ratio_denominator = 1;
+        save_invoice(&env, invoice_id, &invoice);
+        append_audit_entry(&env, invoice_id, symbol_short!("clr_ratio"), &caller);
+        events::split_adjusted(&env, invoice_id, &caller);
+    }
+
+    /// Calculate custom-percentage payouts using largest-remainder rounding.
+    /// The returned amounts always sum exactly to `total`.
+    pub fn preview_invoice_custom_percentages(
+        env: Env,
+        total: i128,
+        ratios: Vec<u32>,
+        denominator: u64,
+    ) -> Vec<i128> {
+        assert!(total >= 0, "amount must be non-negative");
+        if let Err(e) = validate_ratios(&ratios, denominator) {
+            env.panic_with_error(e);
+        }
+        let mut weights = Vec::new(&env);
+        for ratio in ratios.iter() {
+            weights.push_back(ratio as i128);
+        }
+        calc::distribute_with_remainder(&env, total, &weights, denominator as i128)
+            .unwrap_or_else(|e| env.panic_with_error(e))
+    }
+
+    /// Create or replace a bounded creator note. Notes are stored in the
+    /// versioned metadata record so existing deployments remain readable.
+    pub fn set_invoice_note(env: Env, caller: Address, invoice_id: u64, note: String, priority: u32) {
+        require_not_paused(&env);
+        caller.require_auth();
+        assert!(note.len() <= MAX_INVOICE_NOTE_BYTES, "note exceeds maximum length");
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(invoice.creator == caller || invoice.co_creators.iter().any(|c| c == caller), "only a creator can set note");
+        let meta = migrations::InvoiceMeta { note, priority };
+        env.storage().persistent().set(&migrations::invoice_meta_key_v3(invoice_id), &meta);
+        append_audit_entry(&env, invoice_id, symbol_short!("set_note"), &caller);
+    }
+
     /// Issue #451: Pay an invoice with memo validation.
     pub fn pay_with_validated_memo(
         env: Env,
@@ -10882,11 +11190,9 @@ impl SplitContract {
         let n = invoice.recipients.len();
 
         let proportional = if !invoice.ratios.is_empty() {
-            let amount = invoice.amounts.get(idx).unwrap();
-            let ratio = invoice.ratios.get(idx).unwrap();
-            let denom = invoice.ratio_denominator as u128;
-            let r = ratio as u128;
-            checked_proportion(amount as u128, r, denom).expect("ArithmeticOverflow")
+            custom_percentage_payouts(&env, &invoice, funded)
+                .get(idx)
+                .expect("recipient payout missing")
         } else if idx == n - 1 {
             // Last recipient gets remainder
             funded - {
@@ -11013,10 +11319,9 @@ impl SplitContract {
             .expect("recipient not in invoice") as u32;
         let amount = invoice.amounts.get(idx).unwrap();
         let payout = if !invoice.ratios.is_empty() {
-            let ratio = invoice.ratios.get(idx).unwrap();
-            let denom = invoice.ratio_denominator as u128;
-            let r = ratio as u128;
-            checked_proportion(amount as u128, r, denom).expect("ArithmeticOverflow")
+            custom_percentage_payouts(&env, &invoice, funded)
+                .get(idx)
+                .expect("recipient payout missing")
         } else if n == 1 {
             funded
         } else {
@@ -11503,6 +11808,12 @@ impl SplitContract {
 
         let funded = invoice.funded;
         let n = invoice.recipients.len();
+        let custom_stage_payouts = if invoice.ratios.is_empty() {
+            None
+        } else {
+            let stage_total = ((stage_bps as u128).saturating_mul(funded as u128) / 10_000u128) as i128;
+            Some(custom_percentage_payouts(&env, &invoice, stage_total))
+        };
         let mut total_fee: i128 = 0;
         let mut total_tax: i128 = 0;
 
@@ -11516,11 +11827,11 @@ impl SplitContract {
             let recipient = invoice.recipients.get(i).unwrap();
             let amount = invoice.amounts.get(i).unwrap();
             let payout_raw: i128 = if !invoice.ratios.is_empty() {
-                let ratio = invoice.ratios.get(i).unwrap();
-                let denom = invoice.ratio_denominator as u128;
-                let r = ratio as u128;
-                checked_proportion(amount as u128, r, denom)
-                    .expect("ArithmeticOverflow")
+                custom_stage_payouts
+                    .as_ref()
+                    .expect("custom percentages are configured")
+                    .get(i)
+                    .expect("recipient payout missing")
             } else {
                 ((amount as u128)
                     .saturating_mul(stage_bps as u128)
@@ -11764,6 +12075,11 @@ impl SplitContract {
 
         let total: i128 = invoice.amounts.iter().sum();
         let n = invoice.recipients.len();
+        let custom_full_payouts = if invoice.ratios.is_empty() {
+            None
+        } else {
+            Some(custom_percentage_payouts(env, invoice, funded))
+        };
         let mut distributed: i128 = 0;
         let mut total_fee: i128 = 0;
         let mut total_tax: i128 = 0;
@@ -11825,11 +12141,11 @@ impl SplitContract {
 
             // Issue: if split_rules are defined, compute payout from rule instead of amounts[].
             let proportional = if !invoice.ratios.is_empty() {
-                let amount = invoice.amounts.get(i).unwrap();
-                let ratio = invoice.ratios.get(i).unwrap();
-                let denom = invoice.ratio_denominator as u128;
-                let r = ratio as u128;
-                checked_proportion(amount as u128, r, denom).expect("ArithmeticOverflow")
+                custom_full_payouts
+                    .as_ref()
+                    .expect("custom percentages are configured")
+                    .get(i)
+                    .expect("recipient payout missing")
             } else if !invoice.split_rules.is_empty() {
                 let rule = invoice.split_rules.get(i).unwrap();
                 match rule {
@@ -12739,6 +13055,13 @@ impl SplitContract {
             &InvoiceStatus::Expired,
             &env.current_contract_address(),
         );
+
+        // There can be no refund work for an unfunded invoice. Archive it in
+        // the same expiry invocation so expired drafts do not retain a
+        // permanent-storage entry until a separate maintenance sweep.
+        if invoice.funded == 0 {
+            Self::archive_invoice(env, invoice_id);
+        }
     }
 
     /// Refund all payers once the invoice has expired.
@@ -12758,7 +13081,10 @@ impl SplitContract {
         require_fn_not_paused(&env, &symbol_short!("refund"));
         let mut invoice = load_invoice(&env, invoice_id);
 
-        if invoice.status == InvoiceStatus::Pending {
+        // Expiry notification and refund permission are separate: a
+        // permissionless `notify_expired` call must not bypass the configured
+        // recovery grace period before payer funds can be returned.
+        if invoice.status == InvoiceStatus::Pending || invoice.status == InvoiceStatus::Expired {
             let refund_deadline = match invoice.refund_grace_secs {
                 Some(grace_secs) => invoice.deadline.saturating_add(grace_secs),
                 None => invoice.deadline,
@@ -12888,6 +13214,10 @@ impl SplitContract {
         );
         // Clear reentrancy lock on normal exit.
         env.storage().temporary().remove(&reentrancy_lock_key());
+
+        // A successful refund is terminal. Move the record to compact
+        // archival storage immediately instead of requiring a later sweep.
+        Self::archive_invoice(env, invoice_id);
     }
 
     /// Backwards-compatible alias for the expiry-driven refund path.
@@ -13786,8 +14116,16 @@ impl SplitContract {
             env.panic_with_error(e);
         }
         assert!(
+            !invoice.recipients.contains(&recipient),
+            "recipient already exists"
+        );
+        assert!(
             invoice.funded == 0,
             "cannot add recipient after payment received"
+        );
+        assert!(
+            invoice.ratios.is_empty(),
+            "clear custom percentages before changing recipients"
         );
         assert!(amount > 0, "amount must be positive");
         // Issue #933: the new recipient must not push the invoice total past
@@ -13892,6 +14230,10 @@ impl SplitContract {
             "only creator can rebalance recipients"
         );
         assert!(invoice.funded == 0, "payments already received");
+        assert!(
+            invoice.ratios.is_empty(),
+            "clear custom percentages before changing recipients"
+        );
         assert!(invoice.recipients.len() >= 3, "InsufficientRecipients");
 
         let idx = invoice
@@ -13938,8 +14280,22 @@ impl SplitContract {
         invoice.claimed = new_claimed;
 
         save_invoice(&env, invoice_id, &invoice);
+        invalidate_invoice_ext_cache(&env, invoice_id);
         append_audit_entry(&env, invoice_id, symbol_short!("rebal"), &creator);
         events::recipients_rebalanced(&env, invoice_id, &remove_address, removed_amount);
+    }
+
+    /// Publicly named recipient-removal entry point. It preserves the same
+    /// pre-funding, creator-authorized and proportional-redistribution rules
+    /// as `rebalance_recipients` for callers that do not need to know the
+    /// implementation detail behind removal.
+    pub fn remove_recipient(
+        env: Env,
+        creator: Address,
+        invoice_id: u64,
+        recipient: Address,
+    ) {
+        Self::rebalance_recipients(env, creator, invoice_id, recipient)
     }
 
     // -----------------------------------------------------------------------
@@ -14341,6 +14697,19 @@ impl SplitContract {
     /// Return the audit log of the invoice, oldest entry first.
     pub fn get_audit_log(env: Env, invoice_id: u64) -> Vec<AuditEntry> {
         get_audit_log(&env, invoice_id)
+    }
+
+    /// Return a bounded page of detailed payment audit records, oldest first.
+    /// The primary payment shards remain the complete ledger; this is an
+    /// indexer-friendly view capped at the most recent 100 records per invoice.
+    pub fn get_payment_audit(
+        env: Env,
+        invoice_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<PaymentAuditEntry> {
+        let _ = load_invoice(&env, invoice_id);
+        get_payment_audit_entries(&env, invoice_id, offset, limit)
     }
 
     /// Issue #681: Return how much `recipient` has already withdrawn from
@@ -14783,8 +15152,9 @@ impl SplitContract {
     // Archive (issue #40)
     // -----------------------------------------------------------------------
 
-    /// Move a Released or Refunded invoice from persistent storage to instance
-    /// storage (cheaper, shorter TTL), freeing up persistent storage budget.
+    /// Move a terminal invoice from persistent storage to instance storage
+    /// (cheaper, shorter TTL), freeing up persistent storage budget. An
+    /// Expired invoice is archivable only when it has never received funds.
     ///
     /// Panics with "invoice not completed" if the invoice is still Pending or Cancelled.
     /// After archival, `get_invoice` still returns the invoice from instance storage.
@@ -14804,10 +15174,7 @@ impl SplitContract {
             .or_else(|| env.storage().instance().get(&invoice_key(invoice_id)))
             .expect("invoice not found");
 
-        assert!(
-            core.status == InvoiceStatus::Released || core.status == InvoiceStatus::Refunded,
-            "invoice not completed"
-        );
+        assert!(invoice_is_archivable(&core), "invoice not completed");
 
         let ext: InvoiceExt = env
             .storage()
@@ -14922,8 +15289,9 @@ impl SplitContract {
         events::invoice_archived(&env, invoice_id);
     }
 
-    /// Batch archive sweep. Accepts up to 20 invoice IDs; archives those that are
-    /// Released or Refunded. Returns the list of IDs actually archived.
+    /// Batch archive sweep. Accepts up to 20 invoice IDs; archives those that
+    /// are Released, Refunded, or unfunded Expired. Returns the list of IDs
+    /// actually archived.
     pub fn archive_invoices_batch(env: Env, invoice_ids: Vec<u64>) -> Vec<u64> {
         assert!(invoice_ids.len() <= 20, "batch limit exceeded");
 
@@ -14935,7 +15303,7 @@ impl SplitContract {
                 continue;
             }
             let core: InvoiceCore = env.storage().persistent().get(&invoice_key(id)).unwrap();
-            if core.status == InvoiceStatus::Released || core.status == InvoiceStatus::Refunded {
+            if invoice_is_archivable(&core) {
                 let ext: InvoiceExt = env
                     .storage()
                     .persistent()
@@ -17060,6 +17428,179 @@ impl SplitContract {
                 hash.into()
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issues #1225–#1228: payment orchestration
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Preview the exact fee and recipient payouts for every token leg without
+    /// moving funds. The payer's current SEP-41 balance is validated for every
+    /// token so a successful preview is a meaningful preflight check.
+    pub fn preview_multi_token_distribution(
+        env: Env,
+        payer: Address,
+        recipients: Vec<Address>,
+        shares_bps: Vec<u32>,
+        payments: Vec<MultiTokenPayment>,
+    ) -> Vec<MultiTokenDistribution> {
+        payment_orchestration::plan_multi_token_distribution(
+            &env,
+            &payer,
+            &recipients,
+            &shares_bps,
+            &payments,
+        )
+        .unwrap_or_else(|error| panic_with_error!(&env, error))
+    }
+
+    /// Settle multiple token assets in one transaction. Fees are paid to
+    /// `fee_recipient` per token and the net amount is split by `shares_bps`.
+    /// All input and balance checks happen before the first transfer.
+    pub fn distribute_multi_token_payment(
+        env: Env,
+        payer: Address,
+        recipients: Vec<Address>,
+        shares_bps: Vec<u32>,
+        payments: Vec<MultiTokenPayment>,
+        fee_recipient: Address,
+    ) -> Vec<MultiTokenDistribution> {
+        require_not_paused(&env);
+        payer.require_auth();
+        let plan = payment_orchestration::plan_multi_token_distribution(
+            &env,
+            &payer,
+            &recipients,
+            &shares_bps,
+            &payments,
+        )
+        .unwrap_or_else(|error| panic_with_error!(&env, error));
+        payment_orchestration::execute_multi_token_distribution(
+            &env,
+            &payer,
+            &recipients,
+            &fee_recipient,
+            &plan,
+        );
+        plan
+    }
+
+    /// Execute a priority waterfall for one token and retain its final state
+    /// for audit and retry diagnostics. Lower priority values are paid first;
+    /// the optional fallback recipient receives the remainder.
+    pub fn execute_payment_waterfall(
+        env: Env,
+        payer: Address,
+        waterfall_id: u64,
+        token_address: Address,
+        amount: i128,
+        fee_bps: u32,
+        fee_recipient: Address,
+        recipients: Vec<WaterfallRecipient>,
+    ) -> WaterfallState {
+        require_not_paused(&env);
+        payer.require_auth();
+        if payment_orchestration::waterfall_state_exists(&env, &payer, waterfall_id) {
+            panic_with_error!(&env, ContractError::AlreadyExecuted);
+        }
+        if token::Client::new(&env, &token_address).balance(&payer) < amount {
+            panic_with_error!(&env, ContractError::FundingInsufficient);
+        }
+        let fee = payment_orchestration::fee_for(amount, fee_bps)
+            .unwrap_or_else(|error| panic_with_error!(&env, error));
+        let net = amount
+            .checked_sub(fee)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::ArithmeticOverflow));
+        let (payouts, remainder) = payment_orchestration::plan_waterfall(&env, net, &recipients)
+            .unwrap_or_else(|error| panic_with_error!(&env, error));
+
+        let client = token::Client::new(&env, &token_address);
+        if fee > 0 {
+            client.transfer(&payer, &fee_recipient, &fee);
+        }
+        for i in 0..recipients.len() {
+            let payout = payouts.get(i).unwrap();
+            if payout > 0 {
+                client.transfer(&payer, &recipients.get(i).unwrap().recipient, &payout);
+            }
+        }
+
+        let state = WaterfallState {
+            waterfall_id,
+            token: token_address,
+            gross: amount,
+            fee,
+            distributed: net - remainder,
+            remainder,
+            completed: remainder == 0,
+            payouts,
+        };
+        payment_orchestration::save_waterfall_state(&env, &payer, &state);
+        env.events().publish(
+            (symbol_short!("wf_exec"), payer.clone(), waterfall_id),
+            (state.gross, state.fee, state.distributed, state.remainder),
+        );
+        state
+    }
+
+    /// Return the last recorded state for one payer-owned waterfall.
+    pub fn get_payment_waterfall_state(
+        env: Env,
+        payer: Address,
+        waterfall_id: u64,
+    ) -> Option<WaterfallState> {
+        payment_orchestration::get_waterfall_state(&env, &payer, waterfall_id)
+    }
+
+    /// Whether a conditional payment would execute at the current ledger.
+    pub fn check_payment_condition(
+        env: Env,
+        payer: Address,
+        token_address: Address,
+        condition: PaymentCondition,
+    ) -> bool {
+        payment_orchestration::condition_matches(&env, &payer, &token_address, &condition)
+            .unwrap_or_else(|error| panic_with_error!(&env, error))
+    }
+
+    /// Transfer only when `condition` holds. A skipped payment returns `false`
+    /// and emits `cond_skip`; an executed payment returns `true` and emits
+    /// `cond_pay`. Both event forms carry the same token, target and amount.
+    pub fn execute_conditional_payment(
+        env: Env,
+        payer: Address,
+        token_address: Address,
+        target: Address,
+        amount: i128,
+        condition: PaymentCondition,
+    ) -> bool {
+        require_not_paused(&env);
+        payer.require_auth();
+        if amount <= 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        let ready = payment_orchestration::condition_matches(
+            &env,
+            &payer,
+            &token_address,
+            &condition,
+        )
+        .unwrap_or_else(|error| panic_with_error!(&env, error));
+        if !ready {
+            env.events().publish(
+                (symbol_short!("cond_skip"), token_address),
+                (payer, target, amount),
+            );
+            return false;
+        }
+        token::Client::new(&env, &token_address).transfer(&payer, &target, &amount);
+        env.events().publish(
+            (symbol_short!("cond_pay"), token_address),
+            (payer, target, amount),
+        );
+        true
     }
 }
 
@@ -20590,6 +21131,276 @@ impl SplitContract {
     /// Return query performance metrics.
     pub fn get_query_metrics(env: Env) -> QueryMetrics {
         load_query_metrics(&env)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invoice portal operations (#1241 - #1244)
+// ---------------------------------------------------------------------------
+
+/// A document locator is intentionally small: document bytes remain in the
+/// selected content store, while their digest is committed on-chain.
+const MAX_INVOICE_ATTACHMENTS: u32 = 16;
+const MAX_INVOICE_ATTACHMENT_BYTES: u32 = 10 * 1024 * 1024;
+
+fn can_manage_invoice(invoice: &Invoice, caller: &Address) -> bool {
+    invoice.creator == caller.clone() || invoice.co_creators.contains(caller)
+}
+
+fn invoice_matches_filter(
+    invoice: &Invoice,
+    status: &OptionalInvoiceStatus,
+    deadline_from: u64,
+    deadline_to: u64,
+) -> bool {
+    let status_matches = match status {
+        OptionalInvoiceStatus::None => true,
+        OptionalInvoiceStatus::Some(expected) => invoice.status == expected.clone(),
+    };
+    let after_start = deadline_from == 0 || invoice.deadline >= deadline_from;
+    let before_end = deadline_to == 0 || invoice.deadline <= deadline_to;
+    status_matches && after_start && before_end
+}
+
+fn sort_invoice_ids(env: &Env, ids: &mut Vec<u64>, sort: &InvoiceSortOrder) {
+    // The term index and public response are both capped at 100 entries, so
+    // this bounded insertion sort is predictable and avoids a new unbounded
+    // global invoice scan for every portal query.
+    let len = ids.len();
+    for i in 1..len {
+        let mut j = i;
+        while j > 0 {
+            let left_id = ids.get(j - 1).unwrap();
+            let right_id = ids.get(j).unwrap();
+            let left = load_invoice(env, left_id);
+            let right = load_invoice(env, right_id);
+            let left_total: i128 = left.amounts.iter().sum();
+            let right_total: i128 = right.amounts.iter().sum();
+            let swap = match sort {
+                InvoiceSortOrder::IdAsc => left_id > right_id,
+                InvoiceSortOrder::IdDesc => left_id < right_id,
+                InvoiceSortOrder::DeadlineAsc => {
+                    left.deadline > right.deadline
+                        || (left.deadline == right.deadline && left_id > right_id)
+                }
+                InvoiceSortOrder::DeadlineDesc => {
+                    left.deadline < right.deadline
+                        || (left.deadline == right.deadline && left_id < right_id)
+                }
+                InvoiceSortOrder::FundedAsc => {
+                    left.funded > right.funded
+                        || (left.funded == right.funded && left_total > right_total)
+                        || (left.funded == right.funded && left_total == right_total && left_id > right_id)
+                }
+                InvoiceSortOrder::FundedDesc => {
+                    left.funded < right.funded
+                        || (left.funded == right.funded && left_total < right_total)
+                        || (left.funded == right.funded && left_total == right_total && left_id < right_id)
+                }
+            };
+            if !swap {
+                break;
+            }
+            ids.set(j - 1, right_id);
+            ids.set(j, left_id);
+            j -= 1;
+        }
+    }
+}
+
+#[contractimpl]
+impl SplitContract {
+    /// Attach metadata for an externally stored document to an invoice.
+    ///
+    /// This entrypoint validates bounded metadata only.  It does not accept
+    /// file bytes and therefore cannot turn arbitrary uploads into permanent
+    /// contract storage.
+    pub fn add_invoice_attachment(
+        env: Env,
+        caller: Address,
+        invoice_id: u64,
+        content_hash: BytesN<32>,
+        uri: String,
+        media_type: Symbol,
+        size_bytes: u32,
+    ) -> u32 {
+        require_fn_not_paused(&env, &symbol_short!("attach"));
+        caller.require_auth();
+        assert!(size_bytes > 0 && size_bytes <= MAX_INVOICE_ATTACHMENT_BYTES, "InvalidAmount");
+        assert!(uri.len() > 0, "InvalidArgument");
+
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &caller), "NotAuthorizedCollaborator");
+        assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
+
+        let key = invoice_attachments_key(invoice_id);
+        let mut attachments: Vec<InvoiceAttachment> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        assert!(attachments.len() < MAX_INVOICE_ATTACHMENTS, "BatchLimitExceeded");
+        for attachment in attachments.iter() {
+            assert!(attachment.content_hash != content_hash, "DuplicateAttachment");
+        }
+        let id = attachments.len();
+        attachments.push_back(InvoiceAttachment {
+            id,
+            content_hash,
+            uri,
+            media_type,
+            size_bytes,
+            created_at: env.ledger().timestamp(),
+        });
+        env.storage().persistent().set(&key, &attachments);
+        env.events().publish((symbol_short!("att_add"), invoice_id), id);
+        id
+    }
+
+    /// Return attachment metadata without exposing or downloading file bytes.
+    pub fn list_invoice_attachments(env: Env, invoice_id: u64) -> Vec<InvoiceAttachment> {
+        let _: Invoice = load_invoice(&env, invoice_id);
+        env.storage()
+            .persistent()
+            .get(&invoice_attachments_key(invoice_id))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Add a normalised full-text search term to an invoice's bounded index.
+    /// Clients should lowercase/tokenise a human query and intersect the term
+    /// results locally when more than one term is supplied.
+    pub fn add_invoice_search_term(env: Env, caller: Address, invoice_id: u64, term: Symbol) {
+        caller.require_auth();
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &caller), "NotAuthorizedCollaborator");
+        assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
+
+        let key = invoice_search_term_key(&term);
+        let mut ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(&env));
+        if !ids.contains(&invoice_id) {
+            assert!(ids.len() < MAX_PAGE_LIMIT, "BatchLimitExceeded");
+            ids.push_back(invoice_id);
+            env.storage().persistent().set(&key, &ids);
+        }
+    }
+
+    /// Search a pre-tokenised full-text index, optionally narrowing by status
+    /// and deadline range, and return a bounded deterministic sort order.
+    pub fn search_invoices(
+        env: Env,
+        term: Symbol,
+        status: OptionalInvoiceStatus,
+        deadline_from: u64,
+        deadline_to: u64,
+        sort: InvoiceSortOrder,
+        limit: u32,
+    ) -> Vec<u64> {
+        assert!(deadline_to == 0 || deadline_from == 0 || deadline_from <= deadline_to, "InvalidDeadline");
+        let max = if limit == 0 { 0 } else if limit > MAX_PAGE_LIMIT { MAX_PAGE_LIMIT } else { limit };
+        let indexed: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&invoice_search_term_key(&term))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut result: Vec<u64> = Vec::new(&env);
+        for id in indexed.iter() {
+            if result.len() >= max {
+                break;
+            }
+            let invoice = load_invoice(&env, id);
+            if invoice_matches_filter(&invoice, &status, deadline_from, deadline_to) {
+                result.push_back(id);
+            }
+        }
+        sort_invoice_ids(&env, &mut result, &sort);
+        result
+    }
+
+    /// Return canonical invoice data suitable for JSON, CSV, or PDF rendering.
+    /// The `format` argument records the requested output target while keeping
+    /// binary rendering off-chain and deterministic.
+    pub fn export_invoice(
+        env: Env,
+        invoice_id: u64,
+        format: InvoiceExportFormat,
+    ) -> InvoiceExportRecord {
+        match format {
+            InvoiceExportFormat::Json | InvoiceExportFormat::Csv | InvoiceExportFormat::Pdf => {}
+        }
+        let invoice = load_invoice(&env, invoice_id);
+        InvoiceExportRecord {
+            invoice_id,
+            creator: invoice.creator,
+            status: invoice.status,
+            deadline: invoice.deadline,
+            funded: invoice.funded,
+            total_due: invoice.amounts.iter().sum(),
+            funding_token: invoice.funding_token,
+            recipient_count: invoice.recipients.len(),
+        }
+    }
+
+    /// Create a managed view over the funds held for an invoice.  The account
+    /// shares the split contract's vault; no second custody address is created.
+    pub fn create_escrow_account(env: Env, creator: Address, invoice_id: u64) -> EscrowAccount {
+        require_fn_not_paused(&env, &symbol_short!("escrow"));
+        creator.require_auth();
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &creator), "NotAuthorizedCollaborator");
+        assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
+        let key = escrow_account_key(invoice_id);
+        assert!(!env.storage().persistent().has(&key), "AlreadyExecuted");
+        let account = EscrowAccount {
+            invoice_id,
+            creator: invoice.creator,
+            token: invoice.funding_token,
+            balance: invoice.funded,
+            released: 0,
+            status: EscrowAccountStatus::Open,
+            created_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&key, &account);
+        env.events().publish((symbol_short!("esc_new"), invoice_id), creator);
+        account
+    }
+
+    /// Read the current invoice-derived escrow balance and lifecycle state.
+    pub fn get_escrow_account(env: Env, invoice_id: u64) -> EscrowAccount {
+        let mut account: EscrowAccount = env
+            .storage()
+            .persistent()
+            .get(&escrow_account_key(invoice_id))
+            .expect("escrow account not found");
+        let invoice = load_invoice(&env, invoice_id);
+        match invoice.status {
+            InvoiceStatus::Released | InvoiceStatus::Finalised => {
+                account.status = EscrowAccountStatus::Released;
+                account.released = invoice.funded;
+                account.balance = 0;
+            }
+            InvoiceStatus::Refunded => {
+                account.status = EscrowAccountStatus::Refunded;
+                account.balance = 0;
+            }
+            InvoiceStatus::Expired | InvoiceStatus::Cancelled | InvoiceStatus::Deleted => {
+                account.status = EscrowAccountStatus::Expired;
+                account.balance = 0;
+            }
+            _ => {
+                account.status = EscrowAccountStatus::Open;
+                account.balance = invoice.funded;
+            }
+        }
+        account
+    }
+
+    /// Release an invoice-backed escrow through the established invoice
+    /// release flow, preserving all existing payment and dispute guards.
+    pub fn release_escrow_account(env: Env, creator: Address, invoice_id: u64) {
+        creator.require_auth();
+        let invoice = load_invoice(&env, invoice_id);
+        assert!(can_manage_invoice(&invoice, &creator), "NotAuthorizedCollaborator");
+        Self::release_invoice(env, creator, invoice_id, None);
     }
 }
 
