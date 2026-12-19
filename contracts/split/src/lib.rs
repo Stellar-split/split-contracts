@@ -105,6 +105,8 @@ mod escrow_arbitration;
 pub mod escrow_release_conditions;
 // Issue #1246: timeout and permissionless auto-release policy for escrow.
 pub mod escrow_timeout;
+// Issue #1247: escrow dispute and arbitration resolution lifecycle.
+pub mod escrow_dispute_resolution;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
