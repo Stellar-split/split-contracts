@@ -149,6 +149,8 @@ mod sustainability;
 mod cooperative;
 mod state_pruning;
 mod education_lockup;
+// Issue #1288: Query DSL, filtering and aggregation helpers.
+mod query_engine;
 // Issue #1287: Contract interconnection protocol (directory, envelope, inbox).
 mod contract_interconnect;
 // Issue #1286: Append-only event log with replay and queries.
