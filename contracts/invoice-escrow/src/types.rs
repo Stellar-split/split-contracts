@@ -1,6 +1,6 @@
 //! Type definitions for the invoice-escrow contract.
 
-use soroban_sdk::{contracttype, Address, BytesN, Vec};
+use soroban_sdk::{contracttype, Address, Bytes, BytesN, Symbol, Vec};
 
 /// Reason a refund was issued, recorded on the invoice and emitted in the
 /// refund event so indexers can categorise refunds.
@@ -280,6 +280,19 @@ pub struct EscrowArchive {
     pub total_amount: i128,
     pub funded_amount: i128,
     pub cleaned_amount: i128,
+}
+
+/// Append-only, bounded audit record for an escrow operation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowAuditEntry {
+    pub invoice_id: u64,
+    pub sequence: u32,
+    pub operation: Symbol,
+    pub actor: Option<Address>,
+    pub amount: i128,
+    pub timestamp: u64,
+    pub metadata: Bytes,
 }
 
 /// Read-only compliance/audit snapshot for a single invoice, aggregating
