@@ -616,6 +616,17 @@ pub struct Dispute {
     pub status: DisputeStatus,
 }
 
+/// A validated, indexed evidence commitment attached to a dispute.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisputeEvidence {
+    pub index: u32,
+    pub submitted_by: Address,
+    pub content_hash: BytesN<32>,
+    pub size_bytes: u32,
+    pub submitted_at: u64,
+}
+
 /// Where an invoice is in its refund grace timeline.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]

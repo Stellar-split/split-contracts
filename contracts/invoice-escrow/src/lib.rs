@@ -42,7 +42,7 @@ use types::{
     DisputeStatus, EscrowInvoice, EscrowReleased, EscrowStatus, GlobalStats, InvoiceAuditReport, OracleCondition,
     OracleReading, OracleSource, OptionalApprovalStatus, OptionalDisputeStatus, OptionalRefundReason,
     OptionalScheduleStatus, PriceComparator, PriceData, RefundGrace, RefundGraceStatus,
-    RefundReason, ReleaseSchedule, ScheduleStatus,
+    RefundReason, ReleaseSchedule, ScheduleStatus, DisputeEvidence,
 };
 
 // ---------------------------------------------------------------------------
@@ -149,6 +149,14 @@ fn reminder_key(id: u64) -> (Symbol, u64) {
 /// Persistent storage: dispute record for an invoice.
 fn dispute_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("dispute"), id)
+}
+
+fn evidence_key(id: u64, index: u32) -> (Symbol, u64, u32) {
+    (symbol_short!("evidence"), id, index)
+}
+
+fn evidence_count_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("ev_count"), id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,6 +1633,66 @@ impl InvoiceEscrowContract {
     /// Return the current tracked status of an invoice dispute.
     pub fn dispute_status(env: Env, invoice_id: u64) -> OptionalDisputeStatus {
         get_dispute(&env, invoice_id).map(|dispute| dispute.status).into()
+    }
+
+    /// Index a dispute evidence commitment. The file itself remains off-chain;
+    /// the hash, submitter, size and timestamp provide an auditable reference.
+    pub fn submit_evidence(
+        env: Env,
+        submitter: Address,
+        invoice_id: u64,
+        content_hash: BytesN<32>,
+        size_bytes: u32,
+    ) -> Result<u32, Error> {
+        submitter.require_auth();
+        let invoice = get_invoice(&env, invoice_id)?;
+        let dispute = get_dispute(&env, invoice_id).ok_or(Error::NoDispute)?;
+        if dispute.status != DisputeStatus::Open {
+            return Err(Error::DisputeAlreadyResolved);
+        }
+        let is_arbiter = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&arbiter_key())
+            .map(|arbiter| arbiter == submitter)
+            .unwrap_or(false);
+        let approval = get_approval(&env, invoice_id);
+        let participant = submitter == invoice.creator
+            || is_arbiter
+            || approval.as_ref().map(|a| a.signers.contains(&submitter)).unwrap_or(false);
+        if !participant {
+            return Err(Error::UnauthorizedEvidence);
+        }
+        if size_bytes == 0 {
+            return Err(Error::InvalidEvidence);
+        }
+        let index: u32 = env.storage().persistent().get(&evidence_count_key(invoice_id)).unwrap_or(0);
+        let evidence = DisputeEvidence {
+            index,
+            submitted_by: submitter.clone(),
+            content_hash,
+            size_bytes,
+            submitted_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&evidence_key(invoice_id, index), &evidence);
+        env.storage().persistent().set(&evidence_count_key(invoice_id), &index.saturating_add(1));
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("evidence"), invoice_id),
+            (index, submitter),
+        );
+        Ok(index)
+    }
+
+    /// Return all indexed evidence for an invoice in submission order.
+    pub fn get_evidence(env: Env, invoice_id: u64) -> Vec<DisputeEvidence> {
+        let count: u32 = env.storage().persistent().get(&evidence_count_key(invoice_id)).unwrap_or(0);
+        let mut records = Vec::new(&env);
+        for index in 0..count {
+            if let Some(record) = env.storage().persistent().get(&evidence_key(invoice_id, index)) {
+                records.push_back(record);
+            }
+        }
+        records
     }
 
     /// Decide an open dispute. Arbiter only.

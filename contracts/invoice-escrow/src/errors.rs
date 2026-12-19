@@ -115,6 +115,10 @@ pub enum Error {
     NotDisputed = 51,
     /// A payment reminder has already been sent within the cooldown window.
     ReminderAlreadySent = 52,
+    /// Evidence must contain a non-zero size and a valid commitment.
+    InvalidEvidence = 53,
+    /// Caller is not a participant in the dispute.
+    UnauthorizedEvidence = 54,
 }
 
 /// Returns a human-readable recovery suggestion for the given error.
@@ -331,6 +335,14 @@ pub fn get_recovery_suggestion(error: Error) -> String {
             &Env::default(),
             "A payment reminder was already sent recently; wait for the cooldown window to elapse.",
         ),
+        Error::InvalidEvidence => String::from_str(
+            &Env::default(),
+            "Evidence must include a non-zero file size and a valid content commitment.",
+        ),
+        Error::UnauthorizedEvidence => String::from_str(
+            &Env::default(),
+            "Only a dispute participant or configured arbiter may submit evidence.",
+        ),
     }
 }
 
@@ -389,6 +401,8 @@ pub fn error_from_code(code: u32) -> Option<Error> {
         50 => Some(Error::AlreadyDisputed),
         51 => Some(Error::NotDisputed),
         52 => Some(Error::ReminderAlreadySent),
+        53 => Some(Error::InvalidEvidence),
+        54 => Some(Error::UnauthorizedEvidence),
         _ => None,
     }
 }
