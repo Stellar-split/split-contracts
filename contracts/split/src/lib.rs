@@ -171,6 +171,8 @@ mod perf_profiling;
 mod contract_health;
 // Issue #1185: Invoice delegation with permission levels.
 mod invoice_delegation;
+// Issue #1267: Fraud risk scoring and pattern detection helpers.
+mod fraud_detection;
 // Issue #1265: Signature verification policy (multi-signature threshold, key revocation).
 mod signature_verification;
 
