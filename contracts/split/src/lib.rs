@@ -105,6 +105,8 @@ mod escrow_arbitration;
 pub mod dispute_escalation;
 // Issue #1258: dispute ruling, fund distribution and immutable finalization.
 pub mod dispute_resolution;
+// Issue #1259: bounded appeal submission, review and decision override state.
+pub mod dispute_appeal;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
