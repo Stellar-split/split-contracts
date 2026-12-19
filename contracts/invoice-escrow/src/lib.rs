@@ -42,7 +42,7 @@ use types::{
     DisputeStatus, EscrowInvoice, EscrowReleased, EscrowStatus, GlobalStats, InvoiceAuditReport, OracleCondition,
     OracleReading, OracleSource, OptionalApprovalStatus, OptionalDisputeStatus, OptionalRefundReason,
     OptionalScheduleStatus, PriceComparator, PriceData, RefundGrace, RefundGraceStatus,
-    FeeConfig, RefundReason, ReleaseSchedule, ScheduleStatus,
+    EscrowAnalytics, EscrowReport, FeeConfig, RefundReason, ReleaseSchedule, ScheduleStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -2572,6 +2572,48 @@ impl InvoiceEscrowContract {
     /// their lifecycle. Intended for off-chain dashboards / trend reports.
     pub fn get_global_stats(env: Env) -> GlobalStats {
         get_global_stats(&env)
+    }
+
+    /// Return derived counters suitable for an escrow dashboard.
+    pub fn get_analytics(env: Env) -> EscrowAnalytics {
+        let stats = get_global_stats(&env);
+        let terminal = stats.invoices_released
+            .saturating_add(stats.invoices_refunded)
+            .saturating_add(stats.invoices_cancelled);
+        let invoices_active = stats.invoices_created.saturating_sub(terminal);
+        let release_rate_bps = if stats.invoices_created == 0 {
+            0
+        } else {
+            ((stats.invoices_released.saturating_mul(10_000)) / stats.invoices_created) as u32
+        };
+        EscrowAnalytics {
+            invoices_created: stats.invoices_created,
+            invoices_active,
+            invoices_released: stats.invoices_released,
+            invoices_refunded: stats.invoices_refunded,
+            invoices_cancelled: stats.invoices_cancelled,
+            total_released_volume: stats.total_released_volume,
+            total_refunded_volume: stats.total_refunded_volume,
+            total_fees_collected: stats.total_fees_collected,
+            release_rate_bps,
+        }
+    }
+
+    /// Build a cumulative analytics report for the requested ledger-time
+    /// window. Historical per-invoice counters are intentionally not stored;
+    /// indexers can use the emitted lifecycle events for exact time slicing.
+    pub fn generate_report(env: Env, from: u64, to: u64) -> EscrowReport {
+        EscrowReport {
+            from,
+            to,
+            generated_at: env.ledger().timestamp(),
+            analytics: Self::get_analytics(env.clone()),
+        }
+    }
+
+    /// Alias for clients that use an explicit escrow prefix in query names.
+    pub fn get_escrow_analytics(env: Env) -> EscrowAnalytics {
+        Self::get_analytics(env)
     }
 
     /// Build a read-only compliance/audit snapshot for a single invoice,

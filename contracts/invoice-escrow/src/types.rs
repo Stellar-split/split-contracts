@@ -242,6 +242,33 @@ pub struct FeeConfig {
     pub recipient: Address,
 }
 
+/// Derived dashboard metrics for the escrow contract.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowAnalytics {
+    pub invoices_created: u64,
+    pub invoices_active: u64,
+    pub invoices_released: u64,
+    pub invoices_refunded: u64,
+    pub invoices_cancelled: u64,
+    pub total_released_volume: i128,
+    pub total_refunded_volume: i128,
+    pub total_fees_collected: i128,
+    /// Released invoices as a percentage in basis points.
+    pub release_rate_bps: u32,
+}
+
+/// Point-in-time analytics report. The contract stores cumulative counters;
+/// `from` and `to` identify the reporting window for indexers and consumers.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowReport {
+    pub from: u64,
+    pub to: u64,
+    pub generated_at: u64,
+    pub analytics: EscrowAnalytics,
+}
+
 /// Read-only compliance/audit snapshot for a single invoice, aggregating
 /// state already stored by the contract into one call so off-chain
 /// reporting tools don't need to issue separate queries per sub-record.
