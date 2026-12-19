@@ -150,6 +150,15 @@ pub mod shard_routing;
 mod insurance_pool;
 pub mod shard_messaging;
 mod sustainability;
+// Issue #1284: Two-level (L1/L2) cache with invalidation and consistency tracking.
+mod tiered_cache;
+// Issue #1283: Markdown documentation generation helpers.
+mod doc_generation;
+// Issue #1282: Environment-independent test assertions, mock factories and coverage tracker.
+#[cfg(test)]
+mod test_assertions;
+// Issue #1281: Contract lifecycle state machine.
+mod contract_lifecycle;
 mod cooperative;
 mod state_pruning;
 mod education_lockup;
