@@ -1337,7 +1337,7 @@ impl InvoiceEscrowContract {
     /// * [`Error::AlreadyDisputed`] — A lock is already active for this invoice.
     pub fn open_dispute(env: Env, invoice_id: u64, reason_hash: BytesN<32>) -> Result<(), Error> {
         let admin = require_admin(&env);
-        let invoice = get_invoice(&env, invoice_id)?;
+        let mut invoice = get_invoice(&env, invoice_id)?;
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
@@ -1520,7 +1520,7 @@ impl InvoiceEscrowContract {
     /// * [`Error::NotVoted`]        — `signer` has no vote to revoke.
     pub fn revoke_vote(env: Env, signer: Address, invoice_id: u64) -> Result<ApprovalStatus, Error> {
         signer.require_auth();
-        let invoice = get_invoice(&env, invoice_id)?;
+        let mut invoice = get_invoice(&env, invoice_id)?;
         if !is_open(&invoice) {
             return Err(Error::InvalidStatus);
         }
@@ -1570,6 +1570,12 @@ impl InvoiceEscrowContract {
         Ok(())
     }
 
+    /// Assign the address responsible for arbitration (admin-only alias with
+    /// workflow-oriented naming).
+    pub fn assign_arbitrator(env: Env, arbitrator: Address) -> Result<(), Error> {
+        Self::set_arbiter(env, arbitrator)
+    }
+
     /// Return the configured arbiter, if any.
     pub fn get_arbiter(env: Env) -> Option<Address> {
         env.storage().instance().get(&arbiter_key())
@@ -1592,7 +1598,7 @@ impl InvoiceEscrowContract {
         if env.storage().instance().get::<_, Address>(&arbiter_key()).is_none() {
             return Err(Error::NoArbiter);
         }
-        let invoice = get_invoice(&env, invoice_id)?;
+        let mut invoice = get_invoice(&env, invoice_id)?;
         let approval = get_approval(&env, invoice_id).ok_or(Error::NoCosigners)?;
         if approval.status != ApprovalStatus::Rejected {
             return Err(Error::DisputeNotEligible);
@@ -1633,6 +1639,32 @@ impl InvoiceEscrowContract {
     /// Return the current tracked status of an invoice dispute.
     pub fn dispute_status(env: Env, invoice_id: u64) -> OptionalDisputeStatus {
         get_dispute(&env, invoice_id).map(|dispute| dispute.status).into()
+    }
+
+    /// Re-open a resolved dispute for a participant's appeal. The appeal
+    /// starts a fresh decision window while retaining the original record and
+    /// its audit timeline (the raised timestamp is refreshed).
+    pub fn appeal_dispute(env: Env, appellant: Address, invoice_id: u64) -> Result<(), Error> {
+        appellant.require_auth();
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        let mut dispute = get_dispute(&env, invoice_id).ok_or(Error::NoDispute)?;
+        if dispute.status == DisputeStatus::Open {
+            return Err(Error::DisputeAlreadyOpen);
+        }
+        let approval = get_approval(&env, invoice_id);
+        let participant = appellant == invoice.creator
+            || approval.as_ref().map(|a| a.signers.contains(&appellant)).unwrap_or(false);
+        if !participant {
+            return Err(Error::UnauthorizedEvidence);
+        }
+        dispute.raised_by = appellant.clone();
+        dispute.raised_at = env.ledger().timestamp();
+        dispute.status = DisputeStatus::Open;
+        save_dispute(&env, invoice_id, &dispute);
+        invoice.status = EscrowStatus::Disputed;
+        save_invoice(&env, invoice_id, &invoice);
+        emit_dispute_raised(&env, invoice_id, &appellant, dispute.raised_at);
+        Ok(())
     }
 
     /// Index a dispute evidence commitment. The file itself remains off-chain;
