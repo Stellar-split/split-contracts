@@ -107,6 +107,8 @@ pub mod escrow_release_conditions;
 pub mod escrow_timeout;
 // Issue #1247: escrow dispute and arbitration resolution lifecycle.
 pub mod escrow_dispute_resolution;
+// Issue #1248: bounded multi-step escrow releases.
+pub mod escrow_partial_release;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
