@@ -115,6 +115,8 @@ pub enum Error {
     NotDisputed = 51,
     /// A payment reminder has already been sent within the cooldown window.
     ReminderAlreadySent = 52,
+    /// Fee basis points exceed 10000 (100%).
+    InvalidFeeRate = 53,
 }
 
 /// Returns a human-readable recovery suggestion for the given error.
@@ -331,6 +333,10 @@ pub fn get_recovery_suggestion(error: Error) -> String {
             &Env::default(),
             "A payment reminder was already sent recently; wait for the cooldown window to elapse.",
         ),
+        Error::InvalidFeeRate => String::from_str(
+            &Env::default(),
+            "Fee rate must be between 0 and 10000 basis points.",
+        ),
     }
 }
 
@@ -389,6 +395,7 @@ pub fn error_from_code(code: u32) -> Option<Error> {
         50 => Some(Error::AlreadyDisputed),
         51 => Some(Error::NotDisputed),
         52 => Some(Error::ReminderAlreadySent),
+        53 => Some(Error::InvalidFeeRate),
         _ => None,
     }
 }

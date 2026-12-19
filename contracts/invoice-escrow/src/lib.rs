@@ -42,7 +42,7 @@ use types::{
     DisputeStatus, EscrowInvoice, EscrowReleased, EscrowStatus, GlobalStats, InvoiceAuditReport, OracleCondition,
     OracleReading, OracleSource, OptionalApprovalStatus, OptionalDisputeStatus, OptionalRefundReason,
     OptionalScheduleStatus, PriceComparator, PriceData, RefundGrace, RefundGraceStatus,
-    RefundReason, ReleaseSchedule, ScheduleStatus,
+    FeeConfig, RefundReason, ReleaseSchedule, ScheduleStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,6 +79,11 @@ fn default_grace_key() -> Symbol {
 /// Instance storage: contract-wide payment analytics (see [`GlobalStats`]).
 fn global_stats_key() -> Symbol {
     symbol_short!("g_stats")
+}
+
+/// Instance storage: the fee charged on released escrows, if configured.
+fn fee_config_key() -> Symbol {
+    symbol_short!("fee_cfg")
 }
 
 /// Persistent storage: per-invoice record keyed by `(escrow, id)`.
@@ -236,6 +241,17 @@ fn get_global_stats(env: &Env) -> GlobalStats {
 
 fn save_global_stats(env: &Env, stats: &GlobalStats) {
     env.storage().instance().set(&global_stats_key(), stats);
+}
+
+fn get_fee_config(env: &Env) -> Option<FeeConfig> {
+    env.storage().instance().get(&fee_config_key())
+}
+
+fn fee_for_amount(config: &FeeConfig, amount: i128) -> Result<i128, Error> {
+    amount
+        .checked_mul(config.fee_bps as i128)
+        .and_then(|value| value.checked_div(10_000))
+        .ok_or(Error::InvalidAmount)
 }
 
 /// Increments `invoice`'s configuration revision, persists it, and emits
@@ -469,12 +485,27 @@ fn execute_release(env: &Env, id: u64, invoice: &mut EscrowInvoice) -> (Address,
     invoice.status = EscrowStatus::Released;
     save_invoice(env, id, invoice);
     let token_client = token::Client::new(env, &invoice.token);
-    token_client.transfer(&env.current_contract_address(), &creator, &total);
+    let fee = get_fee_config(env)
+        .map(|config| fee_for_amount(&config, total).expect("fee overflow"))
+        .unwrap_or(0);
+    let net = total.saturating_sub(fee);
+    if fee > 0 {
+        let config = get_fee_config(env).expect("fee config missing");
+        token_client.transfer(&env.current_contract_address(), &config.recipient, &fee);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("fee"), id),
+            (config.recipient, fee, config.fee_bps),
+        );
+    }
+    if net > 0 {
+        token_client.transfer(&env.current_contract_address(), &creator, &net);
+    }
     emit_released(env, id, total);
 
     let mut stats = get_global_stats(env);
     stats.invoices_released = stats.invoices_released.saturating_add(1);
     stats.total_released_volume = stats.total_released_volume.saturating_add(total);
+    stats.total_fees_collected = stats.total_fees_collected.saturating_add(fee);
     save_global_stats(env, &stats);
 
     if let Some(mut schedule) = get_schedule(env, id) {
@@ -911,6 +942,47 @@ impl InvoiceEscrowContract {
             .persistent()
             .get(&token_whitelist_key(&token))
             .unwrap_or(false)
+    }
+
+    /// Configure the fee deducted from every escrow release.
+    ///
+    /// The fee is expressed in basis points and paid to `recipient`. A zero
+    /// rate disables deductions while retaining the recipient for a later
+    /// update. Only the contract admin may change this setting.
+    pub fn set_fee_config(
+        env: Env,
+        fee_bps: u32,
+        recipient: Address,
+    ) -> Result<(), Error> {
+        if fee_bps > 10_000 {
+            return Err(Error::InvalidFeeRate);
+        }
+        require_admin(&env);
+        env.storage().instance().set(
+            &fee_config_key(),
+            &FeeConfig { fee_bps, recipient: recipient.clone() },
+        );
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("fee_cfg")),
+            (recipient, fee_bps),
+        );
+        Ok(())
+    }
+
+    /// Return the active release fee configuration, if one has been set.
+    pub fn get_fee_config(env: Env) -> Option<FeeConfig> {
+        get_fee_config(&env)
+    }
+
+    /// Calculate the fee that would be deducted from `amount` at the active
+    /// release rate. Returns zero when no fee configuration exists.
+    pub fn calculate_fee(env: Env, amount: i128) -> Result<i128, Error> {
+        if amount < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        get_fee_config(&env)
+            .map(|config| fee_for_amount(&config, amount))
+            .unwrap_or(Ok(0))
     }
 
     // -----------------------------------------------------------------------

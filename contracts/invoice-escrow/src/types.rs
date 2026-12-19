@@ -228,6 +228,18 @@ pub struct GlobalStats {
     pub total_released_volume: i128,
     /// Sum of amounts returned to payers across all refunds.
     pub total_refunded_volume: i128,
+    /// Sum of fees deducted from released escrows.
+    pub total_fees_collected: i128,
+}
+
+/// Contract-wide escrow fee configuration.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeConfig {
+    /// Fee charged on each release, in basis points (10000 = 100%).
+    pub fee_bps: u32,
+    /// Address receiving deducted fees.
+    pub recipient: Address,
 }
 
 /// Read-only compliance/audit snapshot for a single invoice, aggregating
