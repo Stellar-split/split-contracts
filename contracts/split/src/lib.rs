@@ -147,6 +147,8 @@ mod insurance_pool;
 pub mod shard_messaging;
 mod sustainability;
 mod cooperative;
+// Issue #1269: Encrypted-data envelope and key ring helpers.
+mod data_encryption;
 mod state_pruning;
 mod education_lockup;
 pub mod advance_deposits;
