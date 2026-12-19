@@ -101,6 +101,8 @@ mod invoice_compliance_checklist;
 pub mod split_rules;
 mod split_strategies;
 mod escrow_arbitration;
+// Issue #1245: deterministic release conditions for escrow-backed invoices.
+pub mod escrow_release_conditions;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
