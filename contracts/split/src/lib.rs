@@ -146,6 +146,8 @@ pub mod shard_routing;
 mod insurance_pool;
 pub mod shard_messaging;
 mod sustainability;
+// Issue #1283: Markdown documentation generation helpers.
+mod doc_generation;
 // Issue #1282: Environment-independent test assertions, mock factories and coverage tracker.
 #[cfg(test)]
 mod test_assertions;
