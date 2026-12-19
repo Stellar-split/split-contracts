@@ -42,7 +42,7 @@ use types::{
     DisputeStatus, EscrowInvoice, EscrowReleased, EscrowStatus, GlobalStats, InvoiceAuditReport, OracleCondition,
     OracleReading, OracleSource, OptionalApprovalStatus, OptionalDisputeStatus, OptionalRefundReason,
     OptionalScheduleStatus, PriceComparator, PriceData, RefundGrace, RefundGraceStatus,
-    EscrowAnalytics, EscrowReport, FeeConfig, RefundReason, ReleaseSchedule, ScheduleStatus,
+    EscrowAnalytics, EscrowArchive, EscrowReport, FeeConfig, RefundReason, ReleaseSchedule, ScheduleStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,6 +84,11 @@ fn global_stats_key() -> Symbol {
 /// Instance storage: the fee charged on released escrows, if configured.
 fn fee_config_key() -> Symbol {
     symbol_short!("fee_cfg")
+}
+
+/// Persistent storage: compact state retained after expiry cleanup.
+fn archive_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("archive"), id)
 }
 
 /// Persistent storage: per-invoice record keyed by `(escrow, id)`.
@@ -1206,6 +1211,7 @@ impl InvoiceEscrowContract {
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
+            || invoice.status == EscrowStatus::Expired
         {
             return Err(Error::InvalidStatus);
         }
@@ -1227,6 +1233,99 @@ impl InvoiceEscrowContract {
         );
 
         Ok(())
+    }
+
+    /// Mark an unfunded escrow as expired once its deadline has passed.
+    /// Anyone may call this transition; refunds or cleanup can follow in a
+    /// separate bounded call.
+    pub fn expire_invoice(env: Env, invoice_id: u64) -> Result<(), Error> {
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        if invoice.status != EscrowStatus::Pending && invoice.status != EscrowStatus::Active {
+            return Err(Error::InvalidStatus);
+        }
+        if env.ledger().timestamp() <= invoice.deadline {
+            return Err(Error::DeadlineNotPassed);
+        }
+        invoice.status = EscrowStatus::Expired;
+        save_invoice(&env, invoice_id, &invoice);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("expired"), invoice_id),
+            (invoice.deadline, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Return whether an invoice has passed its deadline and is still open.
+    pub fn is_expired(env: Env, invoice_id: u64) -> bool {
+        get_invoice(&env, invoice_id).map_or(false, |invoice| {
+            (invoice.status == EscrowStatus::Pending || invoice.status == EscrowStatus::Active)
+                && env.ledger().timestamp() > invoice.deadline
+        })
+    }
+
+    /// Refund the supplied payer set for an expired escrow and retain a
+    /// compact archive record. The payer list bounds work per transaction.
+    pub fn cleanup_expired(
+        env: Env,
+        invoice_id: u64,
+        payers: Vec<Address>,
+    ) -> Result<EscrowArchive, Error> {
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        if invoice.status == EscrowStatus::Pending || invoice.status == EscrowStatus::Active {
+            if env.ledger().timestamp() <= invoice.deadline {
+                return Err(Error::DeadlineNotPassed);
+            }
+            invoice.status = EscrowStatus::Expired;
+        } else if invoice.status != EscrowStatus::Expired {
+            return Err(Error::InvalidStatus);
+        }
+
+        let token_client = token::Client::new(&env, &invoice.token);
+        let mut cleaned_amount = 0i128;
+        for payer in payers.iter() {
+            let amount: i128 = env.storage().persistent().get(&deposit_key(invoice_id, &payer)).unwrap_or(0);
+            if amount > 0 {
+                env.storage().persistent().remove(&deposit_key(invoice_id, &payer));
+                token_client.transfer(&env.current_contract_address(), &payer, &amount);
+                cleaned_amount = cleaned_amount.saturating_add(amount);
+                emit_refunded(&env, invoice_id, &payer, amount, &RefundReason::DeadlineExpired);
+            }
+        }
+        invoice.status = EscrowStatus::Refunded;
+        invoice.refund_reason = OptionalRefundReason::Some(RefundReason::DeadlineExpired);
+        save_invoice(&env, invoice_id, &invoice);
+        let archive = EscrowArchive {
+            invoice_id,
+            expired_at: env.ledger().timestamp(),
+            total_amount: invoice.total_amount,
+            funded_amount: invoice.funded_amount,
+            cleaned_amount,
+        };
+        env.storage().persistent().set(&archive_key(invoice_id), &archive);
+        let mut stats = get_global_stats(&env);
+        stats.invoices_refunded = stats.invoices_refunded.saturating_add(1);
+        stats.total_refunded_volume = stats.total_refunded_volume.saturating_add(cleaned_amount);
+        save_global_stats(&env, &stats);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("cleaned"), invoice_id),
+            cleaned_amount,
+        );
+        Ok(archive)
+    }
+
+    /// Return the archived summary for a cleaned-up escrow.
+    pub fn get_escrow_archive(env: Env, invoice_id: u64) -> Option<EscrowArchive> {
+        env.storage().persistent().get(&archive_key(invoice_id))
+    }
+
+    /// Compatibility alias for callers that name the operation explicitly as
+    /// archiving rather than cleanup.
+    pub fn archive_expired(
+        env: Env,
+        invoice_id: u64,
+        payers: Vec<Address>,
+    ) -> Result<EscrowArchive, Error> {
+        Self::cleanup_expired(env, invoice_id, payers)
     }
 
     /// Refund all depositors after the deadline passes without full funding.
@@ -1260,6 +1359,7 @@ impl InvoiceEscrowContract {
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
+            || invoice.status == EscrowStatus::Expired
         {
             return Err(Error::InvalidStatus);
         }
@@ -1328,6 +1428,7 @@ impl InvoiceEscrowContract {
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
+            || invoice.status == EscrowStatus::Expired
         {
             return Err(Error::InvalidStatus);
         }
@@ -1691,6 +1792,7 @@ impl InvoiceEscrowContract {
                 if invoice.status == EscrowStatus::Released
                     || invoice.status == EscrowStatus::Refunded
                     || invoice.status == EscrowStatus::Cancelled
+                    || invoice.status == EscrowStatus::Expired
                 {
                     return Err(Error::InvalidStatus);
                 }
@@ -1703,6 +1805,7 @@ impl InvoiceEscrowContract {
                 if invoice.status == EscrowStatus::Released
                     || invoice.status == EscrowStatus::Refunded
                     || invoice.status == EscrowStatus::Cancelled
+                    || invoice.status == EscrowStatus::Expired
                 {
                     return Err(Error::InvalidStatus);
                 }

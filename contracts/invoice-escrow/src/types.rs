@@ -103,6 +103,8 @@ pub enum EscrowStatus {
     Refunded,
     /// Admin explicitly cancelled the invoice before release.
     Cancelled,
+    /// Deadline passed and the escrow is awaiting cleanup/refunds.
+    Expired,
     /// A stakeholder has raised a dispute; deposits/release are frozen
     /// pending admin arbitration or automatic timeout resolution.
     Disputed,
@@ -267,6 +269,17 @@ pub struct EscrowReport {
     pub to: u64,
     pub generated_at: u64,
     pub analytics: EscrowAnalytics,
+}
+
+/// Compact record retained after an expired escrow has been cleaned up.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowArchive {
+    pub invoice_id: u64,
+    pub expired_at: u64,
+    pub total_amount: i128,
+    pub funded_amount: i128,
+    pub cleaned_amount: i128,
 }
 
 /// Read-only compliance/audit snapshot for a single invoice, aggregating
