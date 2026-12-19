@@ -149,6 +149,8 @@ mod sustainability;
 mod cooperative;
 mod state_pruning;
 mod education_lockup;
+// Issue #1287: Contract interconnection protocol (directory, envelope, inbox).
+mod contract_interconnect;
 // Issue #1286: Append-only event log with replay and queries.
 mod event_sourcing;
 // Issue #1285: Two-phase commit coordinator for distributed transactions.
