@@ -47,6 +47,11 @@ mod invoice_batch;
 #[cfg(test)]
 mod invoice_batch_test;
 
+// Issue #1312: Invoice creation review and dry-run validation.
+mod invoice_creation_opt;
+#[cfg(test)]
+mod invoice_creation_opt_test;
+
 use errors::Error;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
