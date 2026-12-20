@@ -31,6 +31,10 @@ mod escrow_timeout;
 mod invoice_archive;
 #[cfg(test)]
 mod invoice_archive_test;
+// Issue #1318: invoice metadata tracking.
+mod invoice_metadata;
+#[cfg(test)]
+mod invoice_metadata_test;
 mod invoice_validation;
 #[cfg(test)]
 mod invoice_validation_test;
