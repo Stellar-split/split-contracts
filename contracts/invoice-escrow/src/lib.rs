@@ -42,6 +42,11 @@ mod invoice_templates;
 #[cfg(test)]
 mod invoice_templates_test;
 
+// Issue #1313: Batch invoice creation.
+mod invoice_batch;
+#[cfg(test)]
+mod invoice_batch_test;
+
 use errors::Error;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
