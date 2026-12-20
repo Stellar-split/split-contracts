@@ -26,6 +26,10 @@
 mod errors;
 // Issue #1218: Escrow timeout and auto-release.
 mod escrow_timeout;
+// Issue #1316: invoice validation rule engine.
+mod invoice_validation;
+#[cfg(test)]
+mod invoice_validation_test;
 mod oracle;
 mod types;
 
