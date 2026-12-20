@@ -32,6 +32,11 @@ mod types;
 #[cfg(test)]
 mod test;
 
+// Issue #1315: Invoice versioning.
+mod invoice_versioning;
+#[cfg(test)]
+mod invoice_versioning_test;
+
 use errors::Error;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
