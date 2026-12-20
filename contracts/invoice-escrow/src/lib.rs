@@ -35,6 +35,10 @@ mod invoice_archive_test;
 mod invoice_metadata;
 #[cfg(test)]
 mod invoice_metadata_test;
+// Issue #1319: invoice reconciliation.
+mod invoice_reconciliation;
+#[cfg(test)]
+mod invoice_reconciliation_test;
 mod invoice_validation;
 #[cfg(test)]
 mod invoice_validation_test;
