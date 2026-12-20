@@ -37,6 +37,11 @@ mod invoice_versioning;
 #[cfg(test)]
 mod invoice_versioning_test;
 
+// Issue #1314: Invoice templates.
+mod invoice_templates;
+#[cfg(test)]
+mod invoice_templates_test;
+
 use errors::Error;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
