@@ -339,3 +339,15 @@ Defined privately in `contracts/split/src/monitoring.rs` as `symbol_short!` keys
 | `mon_st` | instance | `MonitoringStats` | Monitor counters |
 | `mon_rcv` | instance | `Address` | Optional alert receiver contract |
 | `(mon_al, u64)` | persistent | `Alert` | Alert record; only the newest `MAX_ALERT_HISTORY` (50) are kept |
+
+## Encryption System Storage (Issues #1012 / #1338)
+
+Defined privately in `contracts/split/src/lib.rs` with the collision-free `enc_` prefix.
+
+| Key | Tier | Value | Purpose |
+|-----|------|-------|---------|
+| `enc_ver` | persistent | `u32` | Current active encryption key version (`0` when unset) |
+| `(enc_key, u32)` | persistent | `EncryptionKey` | Versioned encryption key record (active or retired) |
+| `enc_non` | persistent | `u64` | Strictly monotonic nonce counter preventing nonce reuse |
+| `(enc_dv, BytesN<32>)` | persistent | `u32` | Maps SHA-256 ciphertext hash to encrypting key version |
+| `enc_aud` | persistent | `Vec<EncryptionAuditEntry>` | Bounded encryption audit trail (newest 200 entries) |
