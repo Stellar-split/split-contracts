@@ -230,6 +230,8 @@ mod invoice_delegation;
 mod fraud_detection;
 // Issue #1265: Signature verification policy (multi-signature threshold, key revocation).
 mod signature_verification;
+// Intrusion detection system (anomaly detection, alerting, automated response, and logging).
+pub mod intrusion_detection;
 
 use error::ContractError;
 use validation::assert_valid_bps;

@@ -339,3 +339,27 @@ Defined privately in `contracts/split/src/monitoring.rs` as `symbol_short!` keys
 | `mon_st` | instance | `MonitoringStats` | Monitor counters |
 | `mon_rcv` | instance | `Address` | Optional alert receiver contract |
 | `(mon_al, u64)` | persistent | `Alert` | Alert record; only the newest `MAX_ALERT_HISTORY` (50) are kept |
+
+## Intrusion Detection Storage: `IdsKey` enum
+
+Defined in `contracts/split/src/intrusion_detection.rs` as a dedicated `#[contracttype]` enum so IDS keys cannot collide with core registry enums.
+
+| Variant | Tier | Value | Purpose |
+|---------|------|-------|---------|
+| `Config` | instance | `IdsConfig` | Detection thresholds and automation settings |
+| `ResponsePolicy` | instance | `IdsResponsePolicy` | Severity-to-response action mapping |
+| `Sensors` | instance | `Vec<Address>` | Authorized IDS reporter addresses (≤ `MAX_IDS_SENSORS` = 20) |
+| `AlertReceiver` | instance | `Address` | Optional external alert receiver contract |
+| `NextAlertId` | instance | `u64` | Monotonic alert ID counter |
+| `NextResponseId` | instance | `u64` | Monotonic response record ID counter |
+| `NextLogId` | instance | `u64` | Monotonic IDS log ID counter |
+| `Stats` | instance | `IdsStats` | Aggregate IDS telemetry counters |
+| `QuarantinedList` | persistent | `Vec<Address>` | Tracked quarantined actors (≤ `MAX_QUARANTINED_ACTORS` = 128) |
+| `ActorProfile(Address)` | persistent | `ActorBehaviorProfile` | Per-actor rolling window and amount baseline |
+| `Alert(u64)` | persistent | `IdsAlert` | Persisted alert (newest `MAX_IDS_ALERTS` = 100 kept) |
+| `AlertCooldown(Address, u32)` | persistent | `u64` | Last alert timestamp per `(actor, anomaly_kind)` |
+| `Quarantine(Address)` | persistent | `QuarantineRecord` | Active or historical actor quarantine record |
+| `Throttle(Address)` | persistent | `u64` | Actor throttle expiry timestamp |
+| `Response(u64)` | persistent | `ResponseRecord` | Executed response record (newest `MAX_IDS_RESPONSES` = 100 kept) |
+| `LogEntry(u64)` | persistent | `IdsLogEntry` | Structured IDS log entry (newest `MAX_IDS_LOGS` = 200 kept) |
+| `IdsFrozenInvoice(u64)` | persistent | `bool` | Marker tracking invoices frozen by IDS response actions |
