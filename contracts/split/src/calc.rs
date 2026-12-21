@@ -121,8 +121,21 @@ pub fn distribute_with_remainder(
     if denom <= 0 {
         return Err(ContractError::InvalidAmount);
     }
+    // Negative totals are never valid: they would make the leftover
+    // computation meaningless and could underflow the cast to `usize`.
+    if total < 0 {
+        return Err(ContractError::InvalidAmount);
+    }
 
     let n = ratios.len() as usize;
+
+    // We use a fixed-size array (max 64 recipients) for no_std compatibility.
+    // Contracts with more than 64 recipients would need a larger cap, but
+    // 64 is a reasonable upper bound for on-chain use.
+    const MAX_RECIPIENTS: usize = 64;
+    if n > MAX_RECIPIENTS {
+        return Err(ContractError::InvalidAmount);
+    }
 
     // Compute floor shares and remainders using fixed-point helpers.
     // `mul_div` performs the same floor division as `total * r / denom` but
@@ -132,31 +145,45 @@ pub fn distribute_with_remainder(
     let mut remainders = Vec::new(env);
 
     for r in ratios.iter() {
+        if r < 0 {
+            return Err(ContractError::InvalidAmount);
+        }
         let share = mul_div(total, r, denom)?;
         let rem = mul_mod(total, r, denom)?;
         shares.push_back(share);
         remainders.push_back(rem);
     }
 
-    // How many extra stroops to distribute?
-    let distributed: i128 = shares.iter().sum();
-    let leftover = (total - distributed) as usize;
-
-    // Build an index array sorted by remainder descending.
-    // We use a fixed-size array (max 64 recipients) for no_std compatibility.
-    // Contracts with more than 64 recipients would need a larger cap, but
-    // 64 is a reasonable upper bound for on-chain use.
-    const MAX_RECIPIENTS: usize = 64;
-    if n > MAX_RECIPIENTS {
+    // How many extra stroops to distribute? Use checked arithmetic so a
+    // corrupted/overflowing sum surfaces as an explicit error instead of a
+    // panic or a silently wrong leftover.
+    let mut distributed: i128 = 0;
+    for s in shares.iter() {
+        distributed = distributed
+            .checked_add(s)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+    }
+    let leftover_i128 = total
+        .checked_sub(distributed)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    // The largest-remainder method guarantees `0 <= leftover < n`; anything
+    // else means the inputs were inconsistent, so reject rather than
+    // silently mis-distributing funds.
+    if leftover_i128 < 0 || leftover_i128 > n as i128 {
         return Err(ContractError::InvalidAmount);
     }
+    let leftover = leftover_i128 as usize;
 
+    // Build an index array sorted by remainder descending.
     let mut indices = [0usize; MAX_RECIPIENTS];
     for i in 0..n {
         indices[i] = i;
     }
 
     // Insertion sort by remainder descending (small n, simple is best).
+    // Ties keep the lower index first, which makes micro-amount handling
+    // (e.g. total < n) deterministic: the earliest recipients receive the
+    // available stroops and the rest receive zero.
     for i in 1..n {
         let key = indices[i];
         let key_rem = remainders.get(key as u32).unwrap_or(0);
@@ -173,7 +200,9 @@ pub fn distribute_with_remainder(
         indices[j] = key;
     }
 
-    // Distribute leftover stroops to top-remainder recipients.
+    // Distribute leftover stroops to top-remainder recipients. This is the
+    // dust-prevention step: every leftover stroop is assigned to a recipient
+    // so none remain stuck in the contract.
     let mut shares_mut = Vec::new(env);
     for s in shares.iter() {
         shares_mut.push_back(s);
@@ -182,7 +211,22 @@ pub fn distribute_with_remainder(
     for i in 0..leftover {
         let idx = indices[i] as u32;
         let current = shares_mut.get(idx).unwrap_or(0);
-        shares_mut.set(idx, current + 1);
+        let updated = current
+            .checked_add(1)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        shares_mut.set(idx, updated);
+    }
+
+    // Final validation: the distributed total must reconcile exactly with
+    // the requested total.
+    let mut final_sum: i128 = 0;
+    for s in shares_mut.iter() {
+        final_sum = final_sum
+            .checked_add(s)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+    }
+    if final_sum != total {
+        return Err(ContractError::InvalidAmount);
     }
 
     Ok(shares_mut)
@@ -712,6 +756,96 @@ mod tests {
                 if i != j {
                     assert_ne!(a.code(), b.code());
                 }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #1294: rounding edge cases
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_micro_amount_smaller_than_recipient_count() {
+        let env = Env::default();
+        // 2 stroops across 5 equal recipients: floors are all 0, leftover is 2.
+        // The first two recipients (tie-break by index) get 1 stroop each.
+        let r = assert_exact(&env, 2, &[1, 1, 1, 1, 1], 5);
+        assert_eq!(r.get(0), Some(1));
+        assert_eq!(r.get(1), Some(1));
+        assert_eq!(r.get(2), Some(0));
+        assert_eq!(r.get(3), Some(0));
+        assert_eq!(r.get(4), Some(0));
+    }
+
+    #[test]
+    fn test_micro_amount_single_stroop() {
+        let env = Env::default();
+        // 1 stroop across 3 recipients: exactly one recipient gets it.
+        let r = assert_exact(&env, 1, &[1, 1, 1], 3);
+        assert_eq!(r.get(0), Some(1));
+        assert_eq!(r.get(1), Some(0));
+        assert_eq!(r.get(2), Some(0));
+    }
+
+    #[test]
+    fn test_rounding_largest_remainder_order() {
+        let env = Env::default();
+        // 10 split 1:2:3 (denom=6):
+        // floors: 1, 3, 5 (sum 9), remainders: 4, 2, 0 → leftover 1 goes to index 0.
+        let r = assert_exact(&env, 10, &[1, 2, 3], 6);
+        assert_eq!(r.get(0), Some(2));
+        assert_eq!(r.get(1), Some(3));
+        assert_eq!(r.get(2), Some(5));
+    }
+
+    #[test]
+    fn test_dust_prevented_no_stroops_lost() {
+        let env = Env::default();
+        // 1_000_001 split across 7 equal recipients: 6 recipients get an extra
+        // stroop and nothing is left undistributed.
+        let r = assert_exact(&env, 1_000_001, &[1, 1, 1, 1, 1, 1, 1], 7);
+        let mut ones = 0;
+        for s in r.iter() {
+            if s == 142_858 {
+                ones += 1;
+            }
+        }
+        assert_eq!(ones, 6);
+    }
+
+    #[test]
+    fn test_total_validation_rejects_invalid_inputs() {
+        let env = Env::default();
+        // Negative total is rejected.
+        let neg = distribute_with_remainder(&env, -1, &make_ratios(&env, &[1, 1]), 2);
+        assert_eq!(neg, Err(ContractError::InvalidAmount));
+        // Negative ratio is rejected.
+        let neg_ratio = distribute_with_remainder(&env, 10, &make_ratios(&env, &[1, -1]), 2);
+        assert_eq!(neg_ratio, Err(ContractError::InvalidAmount));
+        // Zero denominator is rejected.
+        let zero_denom = distribute_with_remainder(&env, 10, &make_ratios(&env, &[1, 1]), 0);
+        assert_eq!(zero_denom, Err(ContractError::InvalidAmount));
+        // Empty ratios are rejected.
+        let empty = distribute_with_remainder(&env, 10, &make_ratios(&env, &[]), 1);
+        assert_eq!(empty, Err(ContractError::InvalidAmount));
+    }
+
+    #[test]
+    fn test_total_validation_sum_matches_for_edge_cases() {
+        let env = Env::default();
+        // Exhaustively check small totals against varying recipient counts.
+        for total in 0..=20i128 {
+            for n in 1..=5usize {
+                let ratios: Vec<i128> = {
+                    let mut v = Vec::new(&env);
+                    for _ in 0..n {
+                        v.push_back(1);
+                    }
+                    v
+                };
+                let r = distribute_with_remainder(&env, total, &ratios, n as i128).unwrap();
+                let sum: i128 = r.iter().sum();
+                assert_eq!(sum, total, "total={total} n={n}");
             }
         }
     }

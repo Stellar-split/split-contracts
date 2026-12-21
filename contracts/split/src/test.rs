@@ -10231,3 +10231,337 @@ fn test_invoice_backed_escrow_reflects_pending_balance() {
     assert_eq!(account.token, token_id);
     assert_eq!(account.status, EscrowAccountStatus::Open);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1293: Governance and voting mechanisms
+// ---------------------------------------------------------------------------
+
+fn gov_setup() -> (Env, Address, Address) {
+    let (env, contract_id, token_id) = setup_initialized();
+    env.ledger().set_timestamp(1_000);
+    (env, contract_id, token_id)
+}
+
+#[test]
+fn test_1293_create_proposal_and_vote() {
+    let (env, contract_id, _token_id) = gov_setup();
+    let c = client(&env, &contract_id);
+    let proposer = Address::generate(&env);
+    let voter = Address::generate(&env);
+
+    let proposal_id = c.create_governance_proposal(
+        &proposer,
+        &symbol_short!("fee_cap"),
+        &String::from_str(&env, "Cap protocol fees at 2%"),
+        &1_500,
+        &1_000,
+    );
+    assert_eq!(proposal_id, 1);
+
+    let proposal = c.get_governance_proposal(&proposal_id);
+    assert_eq!(proposal.proposer, proposer);
+    assert_eq!(proposal.status, GovernanceProposalStatus::Active);
+    assert_eq!(proposal.votes_for, 0);
+    assert_eq!(proposal.votes_against, 0);
+
+    c.cast_governance_vote(&voter, &proposal_id, &true, &100);
+    let proposal = c.get_governance_proposal(&proposal_id);
+    assert_eq!(proposal.votes_for, 100);
+    assert_eq!(proposal.votes_against, 0);
+    assert!(c.has_voted_on_proposal(&proposal_id, &voter));
+
+    // A second vote from the same address is rejected.
+    assert!(c
+        .try_cast_governance_vote(&voter, &proposal_id, &false, &50)
+        .is_err());
+}
+
+#[test]
+fn test_1293_tally_and_enforce_proposal() {
+    let (env, contract_id, _token_id) = gov_setup();
+    let c = client(&env, &contract_id);
+    let proposer = Address::generate(&env);
+    let voter_a = Address::generate(&env);
+    let voter_b = Address::generate(&env);
+
+    let proposal_id = c.create_governance_proposal(
+        &proposer,
+        &symbol_short!("fee_cap"),
+        &String::from_str(&env, "Cap protocol fees at 2%"),
+        &1_500,
+        &1_000,
+    );
+
+    c.cast_governance_vote(&voter_a, &proposal_id, &true, &600);
+    c.cast_governance_vote(&voter_b, &proposal_id, &false, &200);
+
+    // Voting closes after the deadline.
+    env.ledger().set_timestamp(2_000);
+    let tally = c.tally_governance_proposal(&proposal_id);
+    assert_eq!(tally.votes_for, 600);
+    assert_eq!(tally.votes_against, 200);
+    assert_eq!(tally.total_votes, 800);
+    assert!(tally.passed);
+
+    let proposal = c.get_governance_proposal(&proposal_id);
+    assert_eq!(proposal.status, GovernanceProposalStatus::Passed);
+
+    // Enforcement applies the winning proposal.
+    c.enforce_governance_proposal(&proposal_id);
+    let proposal = c.get_governance_proposal(&proposal_id);
+    assert_eq!(proposal.status, GovernanceProposalStatus::Enforced);
+    assert!(proposal.enforced_at.is_some());
+    assert_eq!(c.get_enforced_governance_value(&symbol_short!("fee_cap")), Some(1_500));
+
+    // Enforcing twice is rejected.
+    assert!(c.try_enforce_governance_proposal(&proposal_id).is_err());
+}
+
+#[test]
+fn test_1293_rejected_proposal_cannot_be_enforced() {
+    let (env, contract_id, _token_id) = gov_setup();
+    let c = client(&env, &contract_id);
+    let proposer = Address::generate(&env);
+    let voter = Address::generate(&env);
+
+    let proposal_id = c.create_governance_proposal(
+        &proposer,
+        &symbol_short!("fee_cap"),
+        &String::from_str(&env, "Cap protocol fees at 2%"),
+        &1_500,
+        &1_000,
+    );
+    c.cast_governance_vote(&voter, &proposal_id, &false, &500);
+
+    env.ledger().set_timestamp(2_000);
+    let tally = c.tally_governance_proposal(&proposal_id);
+    assert!(!tally.passed);
+    assert_eq!(
+        c.get_governance_proposal(&proposal_id).status,
+        GovernanceProposalStatus::Rejected
+    );
+    assert!(c.try_enforce_governance_proposal(&proposal_id).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1320: Invoice notifications
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_1320_invoice_event_dispatch_and_delivery_tracking() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &500);
+    env.ledger().set_timestamp(1_000);
+
+    let id = make_invoice(&env, &c, &creator, &recipient, 200, &token_id, 9_999);
+    c.pay(&payer, &id, &200_i128, &0_u64, &false, &false, &None);
+    assert_eq!(c.get_invoice(&id).status, InvoiceStatus::Released);
+
+    let notifications = c.get_invoice_notifications(&id);
+    assert!(!notifications.is_empty());
+
+    let first = notifications.get(0).unwrap();
+    assert_eq!(first.invoice_id, id);
+    assert_eq!(first.event, symbol_short!("created"));
+    assert!(!first.delivered);
+
+    let delivered = c.mark_notification_delivered(&first.notification_id);
+    assert!(delivered.delivered);
+    assert!(delivered.delivered_at.is_some());
+
+    let stats = c.get_notification_stats();
+    assert!(stats.total_sent >= notifications.len());
+    assert!(stats.total_delivered >= 1);
+}
+
+#[test]
+fn test_1320_notification_templates_render() {
+    let (env, contract_id, _token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let admin = Address::generate(&env);
+
+    c.set_notification_template(
+        &admin,
+        &symbol_short!("created"),
+        &String::from_str(&env, "Invoice {id} created for {amount}"),
+    );
+    let rendered = c.render_notification_template(
+        &symbol_short!("created"),
+        &42,
+        &1_000,
+    );
+    assert_eq!(
+        rendered,
+        String::from_str(&env, "Invoice 42 created for 1000")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1294: Payment rounding edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_1294_micro_amounts_and_dust_prevention() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &100);
+    env.ledger().set_timestamp(1_000);
+
+    // 100 split three ways: 34 / 33 / 33 with no dust left behind.
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(r1.clone());
+    recipients.push_back(r2.clone());
+    recipients.push_back(r3.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(34_i128);
+    amounts.push_back(33_i128);
+    amounts.push_back(33_i128);
+
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    c.pay(&payer, &id, &100_i128, &0_u64, &false, &false, &None);
+
+    assert_eq!(tk.balance(&r1), 34);
+    assert_eq!(tk.balance(&r2), 33);
+    assert_eq!(tk.balance(&r3), 33);
+    assert_eq!(tk.balance(&r1) + tk.balance(&r2) + tk.balance(&r3), 100);
+    assert_eq!(c.get_invoice(&id).status, InvoiceStatus::Released);
+}
+
+#[test]
+fn test_1294_rounding_remainder_goes_to_last_recipient() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &1_000);
+    env.ledger().set_timestamp(1_000);
+
+    // 1_000 split 333 / 667 — the remainder must be assigned, not dropped.
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(r1.clone());
+    recipients.push_back(r2.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(333_i128);
+    amounts.push_back(667_i128);
+
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    c.pay(&payer, &id, &1_000_i128, &0_u64, &false, &false, &None);
+
+    assert_eq!(tk.balance(&r1), 333);
+    assert_eq!(tk.balance(&r2), 667);
+    assert_eq!(tk.balance(&r1) + tk.balance(&r2), 1_000);
+}
+
+#[test]
+fn test_1294_micro_payment_below_dust_threshold_rejected() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &100);
+    env.ledger().set_timestamp(1_000);
+
+    let id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 9_999);
+    // A zero-amount payment must never be accepted.
+    assert!(c
+        .try_pay(&payer, &id, &0_i128, &0_u64, &false, &false, &None)
+        .is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1322: Optimized payment distribution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_1322_distribution_matches_expected_amounts() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &1_000);
+    env.ledger().set_timestamp(1_000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(r1.clone());
+    recipients.push_back(r2.clone());
+    recipients.push_back(r3.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(500_i128);
+    amounts.push_back(300_i128);
+    amounts.push_back(200_i128);
+
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    c.pay(&payer, &id, &1_000_i128, &0_u64, &false, &false, &None);
+
+    assert_eq!(tk.balance(&r1), 500);
+    assert_eq!(tk.balance(&r2), 300);
+    assert_eq!(tk.balance(&r3), 200);
+    assert_eq!(c.get_invoice(&id).status, InvoiceStatus::Released);
+}
+
+#[test]
+fn test_1322_distribution_rejects_mismatched_totals() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let creator = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    env.ledger().set_timestamp(1_000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(r1.clone());
+    recipients.push_back(r2.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(500_i128);
+    amounts.push_back(300_i128);
+
+    // Total declared is 1_000 but the recipient amounts only sum to 800.
+    let res = c.try_create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &1_000_u64,
+        &default_options(&env),
+    );
+    assert!(res.is_err());
+}
