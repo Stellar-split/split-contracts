@@ -101,14 +101,14 @@ mod invoice_compliance_checklist;
 pub mod split_rules;
 mod split_strategies;
 mod escrow_arbitration;
-// Issue #1257: bounded dispute escalation, deadlines and notification records.
-pub mod dispute_escalation;
-// Issue #1258: dispute ruling, fund distribution and immutable finalization.
-pub mod dispute_resolution;
-// Issue #1259: bounded appeal submission, review and decision override state.
-pub mod dispute_appeal;
-// Issue #1260: dispute metrics, reports, trends and arbitrator statistics.
-pub mod dispute_analytics;
+// Issue #1245: deterministic release conditions for escrow-backed invoices.
+pub mod escrow_release_conditions;
+// Issue #1246: timeout and permissionless auto-release policy for escrow.
+pub mod escrow_timeout;
+// Issue #1247: escrow dispute and arbitration resolution lifecycle.
+pub mod escrow_dispute_resolution;
+// Issue #1248: bounded multi-step escrow releases.
+pub mod escrow_partial_release;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
@@ -189,6 +189,14 @@ mod event_sourcing;
 // Issue #1285: Two-phase commit coordinator for distributed transactions.
 mod two_phase_commit;
 pub mod advance_deposits;
+// Issue #1261: bounded dispute operation and decision audit trail.
+pub mod dispute_audit_trail;
+// Issue #1262: dispute event notification preferences and queue.
+pub mod dispute_notifications;
+// Issue #1263: dispute state and fund recovery procedures.
+pub mod dispute_recovery;
+// Issue #1264: role hierarchy and permission checks.
+pub mod access_control;
 
 // Issue #1033: Analytics and monitoring for usage tracking and alerts.
 mod analytics;
