@@ -48,6 +48,26 @@ mod types;
 #[cfg(test)]
 mod test;
 
+// Issue #1315: Invoice versioning.
+mod invoice_versioning;
+#[cfg(test)]
+mod invoice_versioning_test;
+
+// Issue #1314: Invoice templates.
+mod invoice_templates;
+#[cfg(test)]
+mod invoice_templates_test;
+
+// Issue #1313: Batch invoice creation.
+mod invoice_batch;
+#[cfg(test)]
+mod invoice_batch_test;
+
+// Issue #1312: Invoice creation review and dry-run validation.
+mod invoice_creation_opt;
+#[cfg(test)]
+mod invoice_creation_opt_test;
+
 use errors::Error;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, Bytes, BytesN, Env, Symbol, Vec,
