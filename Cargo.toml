@@ -1,5 +1,5 @@
 [workspace]
-members = ["contracts/split", "contracts/dashboard", "contracts/invoice-escrow", "contracts/factory", "contracts/registry", "contracts/mentorship", "contracts/skill-verification", "contracts/charity-split", "contracts/tax-strategy"]
+members = ["contracts/split", "contracts/dashboard", "contracts/invoice-escrow", "contracts/factory", "contracts/registry", "contracts/mentorship", "contracts/skill-verification", "contracts/charity-split", "contracts/tax-strategy", "contracts/compliance-checking"]
 resolver = "2"
 
 [workspace.dependencies]
