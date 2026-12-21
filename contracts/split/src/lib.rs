@@ -21575,3 +21575,186 @@ impl SplitContract {
         monitoring::dashboard(&env)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1339: Comprehensive security audit logging
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Register `reader` as an authorised audit log reader. Admin only.
+    pub fn add_audit_reader(env: Env, reader: Address) {
+        let admin = require_admin(&env);
+        audit_logging::add_reader(&env, &admin, reader);
+    }
+
+    /// Remove a previously registered audit log reader. Admin only.
+    pub fn remove_audit_reader(env: Env, reader: Address) {
+        let admin = require_admin(&env);
+        audit_logging::remove_reader(&env, &admin, &reader);
+    }
+
+    /// List all authorised audit log readers.
+    pub fn get_audit_readers(env: Env) -> Vec<Address> {
+        audit_logging::get_readers(&env)
+    }
+
+    /// Configure the audit log retention window in seconds. Admin only.
+    pub fn set_audit_retention(env: Env, secs: u64) {
+        require_admin(&env);
+        audit_logging::set_retention_secs(&env, secs);
+    }
+
+    /// Return the configured audit log retention window in seconds.
+    pub fn get_audit_retention(env: Env) -> u64 {
+        audit_logging::get_retention_secs(&env)
+    }
+
+    /// Append a tamper-evident, hash-chained security audit log entry.
+    /// Callable by the contract admin or a registered security auditor.
+    pub fn log_audit_event(
+        env: Env,
+        actor: Address,
+        kind: audit_logging::LogEventKind,
+        action: Symbol,
+        invoice_id: u64,
+        data_hash: Option<BytesN<32>>,
+        note: String,
+    ) -> u64 {
+        security_audit::require_auditor(&env, &actor);
+        audit_logging::append(&env, kind, action, &actor, invoice_id, data_hash, note)
+    }
+
+    /// Fetch a single compliance audit log entry by sequence number.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_entry(
+        env: Env,
+        caller: Address,
+        seq: u64,
+    ) -> Option<audit_logging::ComplianceLogEntry> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::get_entry(&env, seq)
+    }
+
+    /// Fetch up to `limit` compliance audit log entries starting at `from_seq`.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_entries(
+        env: Env,
+        caller: Address,
+        from_seq: u64,
+        limit: u32,
+    ) -> Vec<audit_logging::ComplianceLogEntry> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::get_entries_from(&env, from_seq, limit)
+    }
+
+    /// Fetch live audit entries whose timestamp falls in `[from_ts, to_ts]` inclusive.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_entries_in_range(
+        env: Env,
+        caller: Address,
+        from_ts: u64,
+        to_ts: u64,
+        max_results: u32,
+    ) -> Vec<audit_logging::ComplianceLogEntry> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::entries_in_range(&env, from_ts, to_ts, max_results)
+    }
+
+    /// Fetch live audit entries initiated by `actor`.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_entries_by_actor(
+        env: Env,
+        caller: Address,
+        actor: Address,
+        max_results: u32,
+    ) -> Vec<audit_logging::ComplianceLogEntry> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::entries_by_actor(&env, &actor, max_results)
+    }
+
+    /// Fetch live audit entries matching `action`.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_entries_by_action(
+        env: Env,
+        caller: Address,
+        action: Symbol,
+        max_results: u32,
+    ) -> Vec<audit_logging::ComplianceLogEntry> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::entries_by_action(&env, &action, max_results)
+    }
+
+    /// Fetch live audit entries matching `kind`.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_entries_by_kind(
+        env: Env,
+        caller: Address,
+        kind: audit_logging::LogEventKind,
+        max_results: u32,
+    ) -> Vec<audit_logging::ComplianceLogEntry> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::entries_by_kind(&env, kind, max_results)
+    }
+
+    /// Fetch lifetime action tracking metrics for `action`.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_action_metrics(
+        env: Env,
+        caller: Address,
+        action: Symbol,
+    ) -> Option<audit_logging::ActionMetrics> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::get_action_metrics(&env, &action)
+    }
+
+    /// Fetch lifetime actor activity summary for `actor`.
+    /// Callable by the contract admin or an authorised audit reader.
+    pub fn get_audit_actor_activity(
+        env: Env,
+        caller: Address,
+        actor: Address,
+    ) -> Option<audit_logging::ActorActivity> {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::get_actor_activity(&env, &actor)
+    }
+
+    /// Return aggregate statistics for the compliance audit log.
+    pub fn get_audit_stats(env: Env) -> audit_logging::AuditStats {
+        audit_logging::get_stats(&env)
+    }
+
+    /// Return the current cryptographic SHA-256 chain tip of the audit log.
+    pub fn get_audit_chain_tip(env: Env) -> BytesN<32> {
+        audit_logging::get_chain_tip(&env)
+    }
+
+    /// Verify the hash commitment and chain linkage of a single live entry.
+    pub fn verify_audit_entry(env: Env, seq: u64) -> bool {
+        audit_logging::verify_entry(&env, seq)
+    }
+
+    /// Verify the integrity of the entire live audit log hash chain and emit
+    /// a tamper alert event if tampering is detected.
+    pub fn verify_audit_log_integrity(env: Env) -> audit_logging::IntegrityReport {
+        audit_logging::detect_tampering(&env)
+    }
+
+    /// Generate a comprehensive windowed security audit report including live
+    /// hash-chain integrity status. Callable by admin or an authorised reader.
+    pub fn generate_security_audit_report(
+        env: Env,
+        caller: Address,
+        from_ts: u64,
+        to_ts: u64,
+    ) -> audit_logging::AuditReport {
+        audit_logging::require_authorised_reader(&env, &caller);
+        audit_logging::generate_report(&env, from_ts, to_ts)
+    }
+
+    /// Purge audit log entries older than the configured retention window while
+    /// preserving the hash-chain anchor. Admin only.
+    pub fn purge_expired_audit_logs(env: Env) -> u64 {
+        let admin = require_admin(&env);
+        audit_logging::purge_expired(&env, &admin)
+    }
+}
