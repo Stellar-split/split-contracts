@@ -210,6 +210,32 @@ pub enum StorageKey {
     /// Bitmask of per-field dirty flags for the most recent incremental
     /// update, so a single flush can batch only the changed fields.
     DirtyFieldMask,
+
+    // --- Payment webhooks (issue #1329) ---
+    /// Monotonic counter for webhook registration ids.
+    WebhookCounter,
+    /// Global webhook delivery retry limit.
+    WebhookMaxRetries,
+    /// Webhook delivery retry backoff window (in ledgers).
+    WebhookRetryWindow,
+
+    // --- Payment fees (issue #1330) ---
+    /// Default platform fee configuration (issue #1330).
+    FeeConfig,
+    /// Monotonic counter for fee history entries.
+    FeeHistoryCounter,
+
+    // --- Payment reconciliation (issue #1331) ---
+    /// Monotonic counter for reconciliation report ids.
+    ReconciliationCounter,
+    /// Reconciliation mismatch tolerance threshold.
+    ReconciliationTolerance,
+
+    // --- Data integrity (issue #1337) ---
+    /// Monotonic counter for integrity snapshot ids.
+    IntegritySnapshotCounter,
+    /// Whether data integrity verification is enabled.
+    IntegrityEnabled,
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +343,13 @@ pub enum AddressKey {
     AddressTotal(Address),
     /// Issue #948: Per-address last-activity ledger for incremental flushes.
     AddressLastActive(Address),
+    /// Issue #1329: Webhook secret / signature metadata for a registered
+    /// webhook endpoint, keyed by the endpoint owner address.
+    WebhookSecret(Address),
+    /// Issue #1330: Fee configuration for a creator address.
+    CreatorFeeConfig(Address),
+    /// Issue #1337: Data integrity audit entry for an address.
+    IntegrityAudit(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +382,24 @@ pub enum CompoundKey {
     UsedSignatureNonce(u64, Address),
     /// Issue #948: Per-(invoice, recipient) paid flag.
     RecipientPaid(u64, Address),
+    /// Issue #1329: Webhook registration record keyed by webhook id.
+    Webhook(u64),
+    /// Issue #1329: Webhook delivery attempt / retry counter keyed by
+    /// `(webhook_id, event_seq)`.
+    WebhookDelivery(u64, u64),
+    /// Issue #1330: Per-invoice fee configuration keyed by invoice id.
+    InvoiceFeeConfig(u64),
+    /// Issue #1330: Fee history entry keyed by `(invoice_id, entry_index)`.
+    FeeHistory(u64, u32),
+    /// Issue #1331: Reconciliation report keyed by report id.
+    ReconciliationReport(u64),
+    /// Issue #1331: Reconciliation auto-correction record keyed by
+    /// `(report_id, correction_index)`.
+    ReconciliationCorrection(u64, u32),
+    /// Issue #1337: Data integrity checksum keyed by `(scope_id, record_id)`.
+    IntegrityChecksum(u64, u64),
+    /// Issue #1337: Data integrity snapshot keyed by snapshot id.
+    IntegritySnapshot(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -521,6 +572,11 @@ mod tests {
             StorageKey::ProtocolFee, StorageKey::ReentrancyGuard,
             StorageKey::MinRecipients, StorageKey::StateVersion,
             StorageKey::DirtyFieldMask,
+            StorageKey::WebhookCounter, StorageKey::WebhookMaxRetries,
+            StorageKey::WebhookRetryWindow, StorageKey::FeeConfig,
+            StorageKey::FeeHistoryCounter, StorageKey::ReconciliationCounter,
+            StorageKey::ReconciliationTolerance,
+            StorageKey::IntegritySnapshotCounter, StorageKey::IntegrityEnabled,
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -641,6 +697,9 @@ mod tests {
             AddressKey::PayerHistory(addr.clone()),
             AddressKey::AddressTotal(addr.clone()),
             AddressKey::AddressLastActive(addr.clone()),
+            AddressKey::WebhookSecret(addr.clone()),
+            AddressKey::CreatorFeeConfig(addr.clone()),
+            AddressKey::IntegrityAudit(addr.clone()),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -758,6 +817,14 @@ mod tests {
             CompoundKey::Delegation(id, addr.clone()),
             CompoundKey::PayerCooldown(id, addr.clone()),
             CompoundKey::UsedSignatureNonce(id, addr.clone()),
+            CompoundKey::Webhook(id),
+            CompoundKey::WebhookDelivery(id, 1),
+            CompoundKey::InvoiceFeeConfig(id),
+            CompoundKey::FeeHistory(id, 0),
+            CompoundKey::ReconciliationReport(id),
+            CompoundKey::ReconciliationCorrection(id, 0),
+            CompoundKey::IntegrityChecksum(id, 1),
+            CompoundKey::IntegritySnapshot(id),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -902,5 +969,121 @@ pub fn state_version_key() -> StorageKey {
 /// instance storage (issue #948).
 pub fn dirty_field_mask_key() -> StorageKey {
     StorageKey::DirtyFieldMask
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1329: Payment webhook keys
+// ---------------------------------------------------------------------------
+
+/// Webhook registration record — persistent storage.
+pub fn webhook_key(webhook_id: u64) -> CompoundKey {
+    CompoundKey::Webhook(webhook_id)
+}
+
+/// Webhook delivery retry counter — persistent storage.
+pub fn webhook_delivery_key(webhook_id: u64, event_seq: u64) -> CompoundKey {
+    CompoundKey::WebhookDelivery(webhook_id, event_seq)
+}
+
+/// Webhook secret / signature metadata — persistent storage.
+pub fn webhook_secret_key(owner: Address) -> AddressKey {
+    AddressKey::WebhookSecret(owner)
+}
+
+/// Webhook registration id counter — instance storage.
+pub fn webhook_counter_key() -> StorageKey {
+    StorageKey::WebhookCounter
+}
+
+/// Webhook max retry limit — instance storage.
+pub fn webhook_max_retries_key() -> StorageKey {
+    StorageKey::WebhookMaxRetries
+}
+
+/// Webhook retry backoff window — instance storage.
+pub fn webhook_retry_window_key() -> StorageKey {
+    StorageKey::WebhookRetryWindow
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1330: Payment fee management keys
+// ---------------------------------------------------------------------------
+
+/// Per-invoice fee configuration — persistent storage.
+pub fn invoice_fee_config_key(invoice_id: u64) -> CompoundKey {
+    CompoundKey::InvoiceFeeConfig(invoice_id)
+}
+
+/// Fee history entry — persistent storage.
+pub fn fee_history_key(invoice_id: u64, entry_index: u32) -> CompoundKey {
+    CompoundKey::FeeHistory(invoice_id, entry_index)
+}
+
+/// Per-creator fee configuration — persistent storage.
+pub fn creator_fee_config_key(creator: Address) -> AddressKey {
+    AddressKey::CreatorFeeConfig(creator)
+}
+
+/// Default platform fee configuration — instance storage.
+pub fn fee_config_key() -> StorageKey {
+    StorageKey::FeeConfig
+}
+
+/// Fee history entry counter — instance storage.
+pub fn fee_history_counter_key() -> StorageKey {
+    StorageKey::FeeHistoryCounter
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1331: Payment reconciliation keys
+// ---------------------------------------------------------------------------
+
+/// Reconciliation report — persistent storage.
+pub fn reconciliation_report_key(report_id: u64) -> CompoundKey {
+    CompoundKey::ReconciliationReport(report_id)
+}
+
+/// Reconciliation auto-correction record — persistent storage.
+pub fn reconciliation_correction_key(report_id: u64, correction_index: u32) -> CompoundKey {
+    CompoundKey::ReconciliationCorrection(report_id, correction_index)
+}
+
+/// Reconciliation report id counter — instance storage.
+pub fn reconciliation_counter_key() -> StorageKey {
+    StorageKey::ReconciliationCounter
+}
+
+/// Reconciliation mismatch tolerance threshold — instance storage.
+pub fn reconciliation_tolerance_key() -> StorageKey {
+    StorageKey::ReconciliationTolerance
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1337: Data integrity keys
+// ---------------------------------------------------------------------------
+
+/// Data integrity checksum — persistent storage.
+pub fn integrity_checksum_key(scope_id: u64, record_id: u64) -> CompoundKey {
+    CompoundKey::IntegrityChecksum(scope_id, record_id)
+}
+
+/// Data integrity snapshot — persistent storage.
+pub fn integrity_snapshot_key(snapshot_id: u64) -> CompoundKey {
+    CompoundKey::IntegritySnapshot(snapshot_id)
+}
+
+/// Data integrity audit entry — persistent storage.
+pub fn integrity_audit_key(address: Address) -> AddressKey {
+    AddressKey::IntegrityAudit(address)
+}
+
+/// Data integrity snapshot id counter — instance storage.
+pub fn integrity_snapshot_counter_key() -> StorageKey {
+    StorageKey::IntegritySnapshotCounter
+}
+
+/// Whether data integrity verification is enabled — instance storage.
+pub fn integrity_enabled_key() -> StorageKey {
+    StorageKey::IntegrityEnabled
 }
 

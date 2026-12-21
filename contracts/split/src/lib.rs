@@ -230,6 +230,12 @@ mod invoice_delegation;
 mod fraud_detection;
 // Issue #1265: Signature verification policy (multi-signature threshold, key revocation).
 mod signature_verification;
+// Issue #1330: Payment fee management (calculation, storage, updates, history).
+mod payment_fees;
+// Issue #1331: Payment reconciliation (mismatch detection, auto-correction, reporting).
+mod payment_reconciliation;
+// Issue #1337: Data integrity checks (checksums, hash verification, recovery, auditing).
+mod data_integrity;
 
 use error::ContractError;
 use validation::assert_valid_bps;
@@ -21573,5 +21579,172 @@ impl SplitContract {
     /// Stats, rules, metric values and recent alerts in one read.
     pub fn get_monitoring_dashboard(env: Env) -> monitoring::MonitoringDashboard {
         monitoring::dashboard(&env)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1330: Payment fee management
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Configure the platform fee for an invoice. Admin only.
+    pub fn set_payment_fee(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+        fee_bps: u32,
+    ) -> payment_fees::FeeRecord {
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        assert_valid_bps(fee_bps);
+        payment_fees::set_fee(&env, &admin, invoice_id, fee_bps)
+    }
+
+    /// Return the fee record currently stored for an invoice, if any.
+    pub fn get_payment_fee(env: Env, invoice_id: u64) -> Option<payment_fees::FeeRecord> {
+        payment_fees::get_fee(&env, invoice_id)
+    }
+
+    /// Compute the fee owed for `amount` under the invoice's stored fee.
+    pub fn calculate_payment_fee(env: Env, invoice_id: u64, amount: i128) -> i128 {
+        payment_fees::calculate_fee(&env, invoice_id, amount)
+    }
+
+    /// Update the fee for an invoice, recording the change in history. Admin only.
+    pub fn update_payment_fee(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+        fee_bps: u32,
+    ) -> payment_fees::FeeRecord {
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        assert_valid_bps(fee_bps);
+        payment_fees::update_fee(&env, &admin, invoice_id, fee_bps)
+    }
+
+    /// Full fee change history for an invoice, oldest first.
+    pub fn get_payment_fee_history(env: Env, invoice_id: u64) -> Vec<payment_fees::FeeHistoryEntry> {
+        payment_fees::get_history(&env, invoice_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1331: Payment reconciliation
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Reconcile recorded payments for an invoice against its funded total.
+    /// Returns the reconciliation report. Operator role or higher.
+    pub fn reconcile_payment(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+    ) -> payment_reconciliation::ReconciliationReport {
+        require_not_paused(&env);
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        payment_reconciliation::reconcile(&env, &admin, invoice_id)
+    }
+
+    /// Apply a safe auto-correction for a detected reconciliation mismatch.
+    /// Operator role or higher.
+    pub fn auto_correct_payment(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+    ) -> payment_reconciliation::CorrectionResult {
+        require_not_paused(&env);
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        payment_reconciliation::auto_correct(&env, &admin, invoice_id)
+    }
+
+    /// Return the most recent reconciliation report for an invoice, if any.
+    pub fn get_reconciliation_report(
+        env: Env,
+        invoice_id: u64,
+    ) -> Option<payment_reconciliation::ReconciliationReport> {
+        payment_reconciliation::get_report(&env, invoice_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1337: Data integrity checks
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Verify the stored integrity checksum for an invoice. Operator role or higher.
+    pub fn verify_integrity(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+    ) -> data_integrity::IntegrityReport {
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        data_integrity::verify(&env, &admin, invoice_id)
+    }
+
+    /// Attempt a safe recovery when an integrity check fails. Operator role or higher.
+    pub fn recover_integrity(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+    ) -> data_integrity::RecoveryResult {
+        require_not_paused(&env);
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        data_integrity::recover(&env, &admin, invoice_id)
+    }
+
+    /// Return the integrity audit log for an invoice, oldest first.
+    pub fn get_integrity_audit_log(
+        env: Env,
+        invoice_id: u64,
+    ) -> Vec<data_integrity::IntegrityAuditEntry> {
+        data_integrity::get_audit_log(&env, invoice_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1329: Payment webhook entry points
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Register a webhook endpoint for payment events. Creator or admin only.
+    pub fn register_payment_webhook(
+        env: Env,
+        caller: Address,
+        url: String,
+        secret: BytesN<32>,
+    ) -> u64 {
+        require_not_paused(&env);
+        caller.require_auth();
+        webhooks::register_webhook(&env, &caller, url, secret)
+    }
+
+    /// Remove a previously registered webhook. Creator or admin only.
+    pub fn unregister_payment_webhook(env: Env, caller: Address, webhook_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        webhooks::unregister_webhook(&env, &caller, webhook_id)
+    }
+
+    /// List all registered webhooks.
+    pub fn get_payment_webhooks(env: Env) -> Vec<webhooks::WebhookRegistration> {
+        webhooks::list_webhooks(&env)
+    }
+
+    /// Deliver a payment event to all registered webhooks, applying retry logic.
+    /// Operator role or higher.
+    pub fn deliver_payment_webhook(
+        env: Env,
+        admin: Address,
+        event: webhooks::WebhookEvent,
+    ) -> u32 {
+        require_not_paused(&env);
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        webhooks::deliver_event(&env, &event)
+    }
+
+    /// Retry delivery for a previously failed webhook delivery. Operator role or higher.
+    pub fn retry_payment_webhook(env: Env, admin: Address, delivery_id: u64) -> bool {
+        require_not_paused(&env);
+        require_admin_role(&env, &admin, AdminRole::Operator);
+        webhooks::retry_delivery(&env, delivery_id)
     }
 }
