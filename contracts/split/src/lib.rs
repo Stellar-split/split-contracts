@@ -101,6 +101,14 @@ mod invoice_compliance_checklist;
 pub mod split_rules;
 mod split_strategies;
 mod escrow_arbitration;
+// Issue #1245: deterministic release conditions for escrow-backed invoices.
+pub mod escrow_release_conditions;
+// Issue #1246: timeout and permissionless auto-release policy for escrow.
+pub mod escrow_timeout;
+// Issue #1247: escrow dispute and arbitration resolution lifecycle.
+pub mod escrow_dispute_resolution;
+// Issue #1248: bounded multi-step escrow releases.
+pub mod escrow_partial_release;
 mod tiered_refund;
 mod creator_fee_tiers;
 pub mod pool;
