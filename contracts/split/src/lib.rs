@@ -230,6 +230,14 @@ mod invoice_delegation;
 mod fraud_detection;
 // Issue #1265: Signature verification policy (multi-signature threshold, key revocation).
 mod signature_verification;
+// Issue #1321: Advanced invoice search (engine, filters, pagination, ranking).
+pub mod invoice_search;
+// Issue #1323: Intelligent retry logic for failed payments.
+pub mod payment_retry;
+// Issue #1324: Payment aggregation for efficiency.
+pub mod payment_aggregation;
+// Issue #1325: Payment scheduling capabilities.
+pub mod payment_scheduling;
 
 use error::ContractError;
 use validation::assert_valid_bps;

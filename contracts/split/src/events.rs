@@ -2700,3 +2700,155 @@ pub fn cache_set(env: &Env, key: &Symbol, value_size: u64) {}
 pub fn cache_invalidated(env: &Env, key: &Symbol) {}
 
 pub fn cache_warmed(env: &Env, count: u32) {}
+
+// ---------------------------------------------------------------------------
+// Issue #1323: Payment retry logic events
+// ---------------------------------------------------------------------------
+
+/// Issue #1323: Emitted when a failed payment is scheduled for retry.
+/// Topics: (split, rtry_sch, invoice_id)
+/// Data: (payer, attempt, next_retry_at, event_seq)
+pub fn payment_retry_scheduled(
+    env: &Env,
+    invoice_id: u64,
+    payer: &Address,
+    attempt: u32,
+    next_retry_at: u64,
+) {
+    let event_seq = next_seq(env, invoice_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("rtry_sch"), invoice_id),
+        (payer.clone(), attempt, next_retry_at, event_seq),
+    );
+}
+
+/// Issue #1323: Emitted when a retried payment succeeds.
+/// Topics: (split, rtry_ok, invoice_id)
+/// Data: (payer, attempt, amount, event_seq)
+pub fn payment_retry_succeeded(
+    env: &Env,
+    invoice_id: u64,
+    payer: &Address,
+    attempt: u32,
+    amount: i128,
+) {
+    let event_seq = next_seq(env, invoice_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("rtry_ok"), invoice_id),
+        (payer.clone(), attempt, amount, event_seq),
+    );
+}
+
+/// Issue #1323: Emitted when a payment exhausts all retry attempts.
+/// Topics: (split, rtry_exh, invoice_id)
+/// Data: (payer, attempts, last_failure_at, event_seq)
+pub fn payment_retry_exhausted(
+    env: &Env,
+    invoice_id: u64,
+    payer: &Address,
+    attempts: u32,
+    last_failure_at: u64,
+) {
+    let event_seq = next_seq(env, invoice_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("rtry_exh"), invoice_id),
+        (payer.clone(), attempts, last_failure_at, event_seq),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1324: Payment aggregation events
+// ---------------------------------------------------------------------------
+
+/// Issue #1324: Emitted when a payment is added to an aggregation batch.
+/// Topics: (split, agg_add, batch_id)
+/// Data: (invoice_id, payer, amount, item_count)
+pub fn payment_aggregated(
+    env: &Env,
+    batch_id: u64,
+    invoice_id: u64,
+    payer: &Address,
+    amount: i128,
+    item_count: u32,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("agg_add"), batch_id),
+        (invoice_id, payer.clone(), amount, item_count),
+    );
+}
+
+/// Issue #1324: Emitted when an aggregation batch is flushed and settled.
+/// Topics: (split, agg_flsh, batch_id)
+/// Data: (item_count, total_amount, ledger)
+pub fn payment_aggregation_flushed(
+    env: &Env,
+    batch_id: u64,
+    item_count: u32,
+    total_amount: i128,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("agg_flsh"), batch_id),
+        (item_count, total_amount, env.ledger().sequence()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1325: Payment scheduling events
+// ---------------------------------------------------------------------------
+
+/// Issue #1325: Emitted when a payment schedule is created.
+/// Topics: (split, sch_crt, schedule_id)
+/// Data: (invoice_id, payer, amount, execute_at, event_seq)
+pub fn payment_schedule_created(
+    env: &Env,
+    schedule_id: u64,
+    invoice_id: u64,
+    payer: &Address,
+    amount: i128,
+    execute_at: u64,
+) {
+    let event_seq = next_seq(env, invoice_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("sch_crt"), schedule_id),
+        (invoice_id, payer.clone(), amount, execute_at, event_seq),
+    );
+}
+
+/// Issue #1325: Emitted when a scheduled payment is executed.
+/// Topics: (split, sch_exec, schedule_id)
+/// Data: (invoice_id, payer, amount, ledger, event_seq)
+pub fn payment_schedule_executed(
+    env: &Env,
+    schedule_id: u64,
+    invoice_id: u64,
+    payer: &Address,
+    amount: i128,
+) {
+    let event_seq = next_seq(env, invoice_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("sch_exec"), schedule_id),
+        (
+            invoice_id,
+            payer.clone(),
+            amount,
+            env.ledger().sequence(),
+            event_seq,
+        ),
+    );
+}
+
+/// Issue #1325: Emitted when a payment schedule is cancelled.
+/// Topics: (split, sch_cncl, schedule_id)
+/// Data: (invoice_id, cancelled_by, event_seq)
+pub fn payment_schedule_cancelled(
+    env: &Env,
+    schedule_id: u64,
+    invoice_id: u64,
+    cancelled_by: &Address,
+) {
+    let event_seq = next_seq(env, invoice_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("sch_cncl"), schedule_id),
+        (invoice_id, cancelled_by.clone(), event_seq),
+    );
+}

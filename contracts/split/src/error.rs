@@ -189,6 +189,28 @@ pub enum ContractError {
     NoPendingProposal = 84,
     /// Caller has already approved the pending change proposal.
     ProposalAlreadyApproved = 85,
+    /// Issue #1321: Search pagination parameters are invalid (e.g. zero page size or out-of-range offset).
+    InvalidPagination = 86,
+    /// Issue #1321: The supplied search query is malformed or empty where a query is required.
+    InvalidSearchQuery = 87,
+    /// Issue #1323: A retry was requested before the scheduled backoff delay has elapsed.
+    RetryNotDue = 88,
+    /// Issue #1323: The maximum number of retry attempts for this payment has been exhausted.
+    RetryExhausted = 89,
+    /// Issue #1324: The aggregation batch is already full and cannot accept more entries.
+    BatchFull = 90,
+    /// Issue #1324: An empty batch was supplied where at least one entry is required.
+    EmptyBatch = 91,
+    /// Issue #1324: No aggregate record exists for the requested key.
+    AggregateNotFound = 92,
+    /// Issue #1325: The referenced payment schedule does not exist in storage.
+    ScheduleNotFound = 93,
+    /// Issue #1325: The payment schedule has already been executed.
+    ScheduleAlreadyExecuted = 94,
+    /// Issue #1325: The payment schedule has already been cancelled.
+    ScheduleAlreadyCancelled = 95,
+    /// Issue #1325: The schedule trigger condition is not yet due.
+    TriggerNotDue = 96,
 }
 
 /// Issue #952: Human-readable, actionable recovery suggestions for every
@@ -459,6 +481,39 @@ pub mod recovery {
             }
             ContractError::ProposalAlreadyApproved => {
                 "Caller has already approved this proposal; wait for other collaborators to approve."
+            }
+            ContractError::InvalidPagination => {
+                "Supply a positive page size and an offset within the result set bounds."
+            }
+            ContractError::InvalidSearchQuery => {
+                "Provide a non-empty, well-formed search query before retrying."
+            }
+            ContractError::RetryNotDue => {
+                "The retry backoff delay has not elapsed yet; wait until the scheduled retry time."
+            }
+            ContractError::RetryExhausted => {
+                "All retry attempts have been used; escalate the failure or start a new payment."
+            }
+            ContractError::BatchFull => {
+                "The aggregation batch is full; flush it or start a new batch before adding entries."
+            }
+            ContractError::EmptyBatch => {
+                "Provide at least one entry in the aggregation batch."
+            }
+            ContractError::AggregateNotFound => {
+                "No aggregate exists for this key; record at least one entry before retrieving it."
+            }
+            ContractError::ScheduleNotFound => {
+                "Verify the schedule id exists; create the schedule before operating on it."
+            }
+            ContractError::ScheduleAlreadyExecuted => {
+                "This schedule has already been executed and cannot be run again."
+            }
+            ContractError::ScheduleAlreadyCancelled => {
+                "This schedule has already been cancelled and cannot be modified."
+            }
+            ContractError::TriggerNotDue => {
+                "The schedule trigger condition is not yet met; wait until it becomes due."
             }
         }
     }

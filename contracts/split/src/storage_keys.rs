@@ -278,6 +278,21 @@ pub enum InvoiceKey {
     RecipientCount(u64),
     PaidCount(u64),
     LastModifiedLedger(u64),
+    /// Issue #1321: Per-invoice search-index entry (tokenised searchable
+    /// fields and ranking metadata) used by the invoice search engine.
+    InvoiceSearchIndex(u64),
+    /// Issue #1321: Per-invoice search document (denormalised, pre-ranked
+    /// view of the invoice used to serve search result pages).
+    InvoiceSearchDoc(u64),
+    /// Issue #1323: Per-invoice payment retry state (attempt counter, next
+    /// retry ledger, backoff stage) for failed payments.
+    PaymentRetryState(u64),
+    /// Issue #1324: Per-invoice aggregation record (rolled-up payment totals
+    /// and counts) written by the aggregation engine.
+    PaymentAggregate(u64),
+    /// Issue #1325: Per-invoice payment schedule definition (trigger, amount,
+    /// cadence) used by the scheduling engine.
+    PaymentSchedule(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +332,14 @@ pub enum AddressKey {
     AddressTotal(Address),
     /// Issue #948: Per-address last-activity ledger for incremental flushes.
     AddressLastActive(Address),
+    /// Issue #1321: Per-creator list of searchable invoice ids, used to scope
+    /// invoice search results to a creator.
+    CreatorSearchInvoices(Address),
+    /// Issue #1323: Per-payer pending retry queue (invoice ids awaiting a
+    /// retry attempt).
+    PayerRetryQueue(Address),
+    /// Issue #1325: Per-payer list of scheduled payment ids.
+    PayerSchedules(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +372,21 @@ pub enum CompoundKey {
     UsedSignatureNonce(u64, Address),
     /// Issue #948: Per-(invoice, recipient) paid flag.
     RecipientPaid(u64, Address),
+    /// Issue #1321: Search index posting entry for a `(term, invoice_id)`
+    /// pair, mapping a tokenised search term to the invoice that contains it.
+    SearchPosting(Symbol, u64),
+    /// Issue #1321: Per-`(creator, term)` search posting entry, used to scope
+    /// term lookups to a single creator.
+    CreatorSearchPosting(Address, Symbol),
+    /// Issue #1323: Per-`(invoice, attempt)` retry attempt record, capturing
+    /// the outcome and backoff applied for a single retry attempt.
+    RetryAttempt(u64, u32),
+    /// Issue #1324: Per-`(invoice, batch)` aggregation batch record, holding
+    /// the payments folded into one aggregation batch.
+    AggregationBatch(u64, u64),
+    /// Issue #1325: Per-`(schedule, execution)` schedule execution record,
+    /// tracking each triggered run of a payment schedule.
+    ScheduleExecution(u64, u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +584,9 @@ mod tests {
             InvoiceKey::PaidFlags(id), InvoiceKey::MilestoneFlags(id),
             InvoiceKey::ArchiveMarker(id), InvoiceKey::CreatedLedger(id),
             InvoiceKey::EvSeq(id), InvoiceKey::RecipientsCache(id),
+            InvoiceKey::InvoiceSearchIndex(id), InvoiceKey::InvoiceSearchDoc(id),
+            InvoiceKey::PaymentRetryState(id), InvoiceKey::PaymentAggregate(id),
+            InvoiceKey::PaymentSchedule(id),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -572,6 +613,22 @@ mod tests {
         assert_ne!(
             xdr_ik(&env, &InvoiceKey::RecipientsCache(1)),
             xdr_ik(&env, &InvoiceKey::RecipientsCache(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::InvoiceSearchIndex(1)),
+            xdr_ik(&env, &InvoiceKey::InvoiceSearchIndex(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentRetryState(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentRetryState(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentAggregate(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentAggregate(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentSchedule(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentSchedule(2))
         );
     }
 
@@ -641,6 +698,9 @@ mod tests {
             AddressKey::PayerHistory(addr.clone()),
             AddressKey::AddressTotal(addr.clone()),
             AddressKey::AddressLastActive(addr.clone()),
+            AddressKey::CreatorSearchInvoices(addr.clone()),
+            AddressKey::PayerRetryQueue(addr.clone()),
+            AddressKey::PayerSchedules(addr.clone()),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -746,6 +806,7 @@ mod tests {
         let env = Env::default();
         let addr = soroban_sdk::Address::generate(&env);
         let id = 1u64;
+        let term = symbol_short!("inv");
         let keys: &[CompoundKey] = &[
             CompoundKey::PendingPayout(id, addr.clone()),
             CompoundKey::Channel(id, addr.clone()),
@@ -758,6 +819,11 @@ mod tests {
             CompoundKey::Delegation(id, addr.clone()),
             CompoundKey::PayerCooldown(id, addr.clone()),
             CompoundKey::UsedSignatureNonce(id, addr.clone()),
+            CompoundKey::SearchPosting(term, id),
+            CompoundKey::CreatorSearchPosting(addr.clone(), term),
+            CompoundKey::RetryAttempt(id, 0),
+            CompoundKey::AggregationBatch(id, 0),
+            CompoundKey::ScheduleExecution(id, 0),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -769,138 +835,6 @@ mod tests {
             }
         }
     }
-}
 
-// ---------------------------------------------------------------------------
-// Issue #559: Creator Revenue Share
-// ---------------------------------------------------------------------------
-
-/// Creator fee in basis points stored at invoice creation — persistent storage.
-/// Key: (Symbol, u64) → u32
-#[allow(dead_code)]
-#[inline(always)]
-pub fn creator_fee_bps_key(invoice_id: u64) -> (Symbol, u64) {
-    (PREFIX_CREATOR_FEE_BPS, invoice_id)
-}
-
-/// Set of allowed payment tokens — persistent storage.
-/// Key: Symbol → Vec<Address>
-#[inline(always)]
-pub fn allowed_tokens_key() -> Symbol {
-    PREFIX_ALLOWED_TOKENS
-}
-
-// ---------------------------------------------------------------------------
-// Issue #560: Creator Migration
-// ---------------------------------------------------------------------------
-
-/// Pending successor creator address — persistent storage.
-/// Key: (Symbol, u64) → Address
-#[allow(dead_code)]
-#[inline(always)]
-pub fn pending_creator_key(invoice_id: u64) -> (Symbol, u64) {
-    (PREFIX_PENDING_CREATOR, invoice_id)
-}
-
-// ---------------------------------------------------------------------------
-// Issue #562: Soft-Delete with Tombstone
-// ---------------------------------------------------------------------------
-
-/// Tombstone record for soft-deleted invoices — persistent storage.
-/// Key: (Symbol, u64) → Tombstone
-#[allow(dead_code)]
-#[inline(always)]
-pub fn tombstone_key(invoice_id: u64) -> (Symbol, u64) {
-    (PREFIX_TOMBSTONE, invoice_id)
-}
-
-// ---------------------------------------------------------------------------
-// Issue #708: Per-invoice event sequence counter (typed key)
-// ---------------------------------------------------------------------------
-
-/// Per-invoice event sequence counter — temporary storage.
-///
-/// Returns the [`InvoiceKey::EvSeq`] variant for `invoice_id`, replacing the
-/// old inline `(symbol_short!("ev_seq"), invoice_id)` tuple.
-///
-/// Issue #943: the variant is constructed directly (no intermediate tuple or
-/// `Symbol` allocation), so this is a single-field enum wrap.
-#[inline(always)]
-pub fn ev_seq_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::EvSeq(invoice_id)
-}
-
-// ---------------------------------------------------------------------------
-// Issue #948: Incremental state update keys
-// ---------------------------------------------------------------------------
-
-/// Per-invoice funded amount — persistent storage.
-///
-/// Written on its own when funding changes, so the full invoice entry does
-/// not need to be rewritten (issue #948).
-pub fn funded_amount_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::FundedAmount(invoice_id)
-}
-
-/// Per-invoice released amount — persistent storage.
-pub fn released_amount_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::ReleasedAmount(invoice_id)
-}
-
-/// Per-invoice refunded amount — persistent storage.
-pub fn refunded_amount_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::RefundedAmount(invoice_id)
-}
-
-/// Per-invoice status discriminant — persistent storage.
-pub fn status_field_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::StatusField(invoice_id)
-}
-
-/// Per-invoice recipient count — persistent storage.
-pub fn recipient_count_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::RecipientCount(invoice_id)
-}
-
-/// Per-invoice paid-recipient count — persistent storage.
-pub fn paid_count_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::PaidCount(invoice_id)
-}
-
-/// Per-invoice last-modified ledger — persistent storage.
-pub fn last_modified_ledger_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::LastModifiedLedger(invoice_id)
-}
-
-/// Per-(invoice, recipient) paid flag — persistent storage.
-///
-/// Lets a single payout mark one recipient paid without rewriting the whole
-/// `PaidFlags` vector (issue #948).
-pub fn recipient_paid_key(invoice_id: u64, recipient: Address) -> CompoundKey {
-    CompoundKey::RecipientPaid(invoice_id, recipient)
-}
-
-/// Per-address running total — persistent storage.
-pub fn address_total_key(address: Address) -> AddressKey {
-    AddressKey::AddressTotal(address)
-}
-
-/// Per-address last-activity ledger — persistent storage.
-pub fn address_last_active_key(address: Address) -> AddressKey {
-    AddressKey::AddressLastActive(address)
-}
-
-/// Contract-wide incremental state version — instance storage.
-///
-/// Bumped on every incremental write so readers can detect stale views
-/// without re-reading the full entry (issue #948).
-pub fn state_version_key() -> StorageKey {
-    StorageKey::StateVersion
-}
-
-/// Bitmask of dirty per-field flags for the pending incremental flush —
-/// instance storage (issue #948).
-pub fn dirty_field_mask_key() -> StorageKey {
-    StorageKey::DirtyFieldMask
-}
-
+    #[test]
+    fn new_fe
