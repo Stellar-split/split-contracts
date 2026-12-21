@@ -1,6 +1,6 @@
 //! Type definitions for the invoice-escrow contract.
 
-use soroban_sdk::{contracttype, Address, BytesN, Vec};
+use soroban_sdk::{contracttype, Address, Bytes, BytesN, Symbol, Vec};
 
 /// Reason a refund was issued, recorded on the invoice and emitted in the
 /// refund event so indexers can categorise refunds.
@@ -103,6 +103,8 @@ pub enum EscrowStatus {
     Refunded,
     /// Admin explicitly cancelled the invoice before release.
     Cancelled,
+    /// Deadline passed and the escrow is awaiting cleanup/refunds.
+    Expired,
     /// A stakeholder has raised a dispute; deposits/release are frozen
     /// pending admin arbitration or automatic timeout resolution.
     Disputed,
@@ -228,6 +230,69 @@ pub struct GlobalStats {
     pub total_released_volume: i128,
     /// Sum of amounts returned to payers across all refunds.
     pub total_refunded_volume: i128,
+    /// Sum of fees deducted from released escrows.
+    pub total_fees_collected: i128,
+}
+
+/// Contract-wide escrow fee configuration.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeeConfig {
+    /// Fee charged on each release, in basis points (10000 = 100%).
+    pub fee_bps: u32,
+    /// Address receiving deducted fees.
+    pub recipient: Address,
+}
+
+/// Derived dashboard metrics for the escrow contract.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowAnalytics {
+    pub invoices_created: u64,
+    pub invoices_active: u64,
+    pub invoices_released: u64,
+    pub invoices_refunded: u64,
+    pub invoices_cancelled: u64,
+    pub total_released_volume: i128,
+    pub total_refunded_volume: i128,
+    pub total_fees_collected: i128,
+    /// Released invoices as a percentage in basis points.
+    pub release_rate_bps: u32,
+}
+
+/// Point-in-time analytics report. The contract stores cumulative counters;
+/// `from` and `to` identify the reporting window for indexers and consumers.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowReport {
+    pub from: u64,
+    pub to: u64,
+    pub generated_at: u64,
+    pub analytics: EscrowAnalytics,
+}
+
+/// Compact record retained after an expired escrow has been cleaned up.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowArchive {
+    pub invoice_id: u64,
+    pub expired_at: u64,
+    pub total_amount: i128,
+    pub funded_amount: i128,
+    pub cleaned_amount: i128,
+}
+
+/// Append-only, bounded audit record for an escrow operation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowAuditEntry {
+    pub invoice_id: u64,
+    pub sequence: u32,
+    pub operation: Symbol,
+    pub actor: Option<Address>,
+    pub amount: i128,
+    pub timestamp: u64,
+    pub metadata: Bytes,
 }
 
 /// Read-only compliance/audit snapshot for a single invoice, aggregating

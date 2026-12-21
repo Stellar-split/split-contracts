@@ -34,7 +34,7 @@ mod test;
 
 use errors::Error;
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, token, Address, BytesN, Env, Symbol, Vec,
+    contract, contractimpl, symbol_short, token, Address, Bytes, BytesN, Env, Symbol, Vec,
 };
 use oracle::PriceOracleClient;
 use types::{
@@ -79,6 +79,24 @@ fn default_grace_key() -> Symbol {
 /// Instance storage: contract-wide payment analytics (see [`GlobalStats`]).
 fn global_stats_key() -> Symbol {
     symbol_short!("g_stats")
+}
+
+/// Instance storage: the fee charged on released escrows, if configured.
+fn fee_config_key() -> Symbol {
+    symbol_short!("fee_cfg")
+}
+
+/// Persistent storage: compact state retained after expiry cleanup.
+fn archive_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("archive"), id)
+}
+
+fn audit_count_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("audit_cnt"), id)
+}
+
+fn audit_key(id: u64, sequence: u32) -> (Symbol, u64, u32) {
+    (symbol_short!("audit"), id, sequence)
 }
 
 /// Persistent storage: per-invoice record keyed by `(escrow, id)`.
@@ -180,6 +198,8 @@ const SCHEDULE_TTL_BUFFER_LEDGERS: u32 = 17_280;
 
 /// Maximum refund grace period, including admin extensions (30 days).
 const MAX_REFUND_GRACE_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum audit records retained per invoice.
+const MAX_AUDIT_ENTRIES: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -233,6 +253,29 @@ fn save_invoice(env: &Env, id: u64, invoice: &EscrowInvoice) {
     env.storage().persistent().set(&invoice_key(id), invoice);
 }
 
+fn append_audit(env: &Env, invoice_id: u64, operation: Symbol, actor: Option<Address>, amount: i128) {
+    let count: u32 = env.storage().persistent().get(&audit_count_key(invoice_id)).unwrap_or(0);
+    let entry = EscrowAuditEntry {
+        invoice_id,
+        sequence: count,
+        operation: operation.clone(),
+        actor,
+        amount,
+        timestamp: env.ledger().timestamp(),
+        metadata: Bytes::new(env),
+    };
+    env.storage().persistent().set(&audit_key(invoice_id, count), &entry);
+    let next = count.saturating_add(1);
+    if next > MAX_AUDIT_ENTRIES {
+        env.storage().persistent().remove(&audit_key(invoice_id, next - MAX_AUDIT_ENTRIES - 1));
+    }
+    env.storage().persistent().set(&audit_count_key(invoice_id), &next);
+    env.events().publish(
+        (symbol_short!("escrow"), symbol_short!("audit"), invoice_id),
+        (count, operation),
+    );
+}
+
 /// Loads the contract-wide analytics snapshot, defaulting to all-zero
 /// if none has been recorded yet.
 fn get_global_stats(env: &Env) -> GlobalStats {
@@ -244,6 +287,17 @@ fn get_global_stats(env: &Env) -> GlobalStats {
 
 fn save_global_stats(env: &Env, stats: &GlobalStats) {
     env.storage().instance().set(&global_stats_key(), stats);
+}
+
+fn get_fee_config(env: &Env) -> Option<FeeConfig> {
+    env.storage().instance().get(&fee_config_key())
+}
+
+fn fee_for_amount(config: &FeeConfig, amount: i128) -> Result<i128, Error> {
+    amount
+        .checked_mul(config.fee_bps as i128)
+        .and_then(|value| value.checked_div(10_000))
+        .ok_or(Error::InvalidAmount)
 }
 
 /// Increments `invoice`'s configuration revision, persists it, and emits
@@ -476,13 +530,29 @@ fn execute_release(env: &Env, id: u64, invoice: &mut EscrowInvoice) -> (Address,
     let creator = invoice.creator.clone();
     invoice.status = EscrowStatus::Released;
     save_invoice(env, id, invoice);
+    append_audit(env, id, symbol_short!("released"), Some(creator.clone()), total);
     let token_client = token::Client::new(env, &invoice.token);
-    token_client.transfer(&env.current_contract_address(), &creator, &total);
+    let fee = get_fee_config(env)
+        .map(|config| fee_for_amount(&config, total).expect("fee overflow"))
+        .unwrap_or(0);
+    let net = total.saturating_sub(fee);
+    if fee > 0 {
+        let config = get_fee_config(env).expect("fee config missing");
+        token_client.transfer(&env.current_contract_address(), &config.recipient, &fee);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("fee"), id),
+            (config.recipient, fee, config.fee_bps),
+        );
+    }
+    if net > 0 {
+        token_client.transfer(&env.current_contract_address(), &creator, &net);
+    }
     emit_released(env, id, total);
 
     let mut stats = get_global_stats(env);
     stats.invoices_released = stats.invoices_released.saturating_add(1);
     stats.total_released_volume = stats.total_released_volume.saturating_add(total);
+    stats.total_fees_collected = stats.total_fees_collected.saturating_add(fee);
     save_global_stats(env, &stats);
 
     if let Some(mut schedule) = get_schedule(env, id) {
@@ -921,6 +991,47 @@ impl InvoiceEscrowContract {
             .unwrap_or(false)
     }
 
+    /// Configure the fee deducted from every escrow release.
+    ///
+    /// The fee is expressed in basis points and paid to `recipient`. A zero
+    /// rate disables deductions while retaining the recipient for a later
+    /// update. Only the contract admin may change this setting.
+    pub fn set_fee_config(
+        env: Env,
+        fee_bps: u32,
+        recipient: Address,
+    ) -> Result<(), Error> {
+        if fee_bps > 10_000 {
+            return Err(Error::InvalidFeeRate);
+        }
+        require_admin(&env);
+        env.storage().instance().set(
+            &fee_config_key(),
+            &FeeConfig { fee_bps, recipient: recipient.clone() },
+        );
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("fee_cfg")),
+            (recipient, fee_bps),
+        );
+        Ok(())
+    }
+
+    /// Return the active release fee configuration, if one has been set.
+    pub fn get_fee_config(env: Env) -> Option<FeeConfig> {
+        get_fee_config(&env)
+    }
+
+    /// Calculate the fee that would be deducted from `amount` at the active
+    /// release rate. Returns zero when no fee configuration exists.
+    pub fn calculate_fee(env: Env, amount: i128) -> Result<i128, Error> {
+        if amount < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        get_fee_config(&env)
+            .map(|config| fee_for_amount(&config, amount))
+            .unwrap_or(Ok(0))
+    }
+
     // -----------------------------------------------------------------------
     // Escrow — invoice management
     // -----------------------------------------------------------------------
@@ -976,6 +1087,7 @@ impl InvoiceEscrowContract {
             revision: 0,
         };
         save_invoice(&env, id, &invoice);
+        append_audit(&env, id, symbol_short!("created"), Some(creator.clone()), total_amount);
 
         let mut stats = get_global_stats(&env);
         stats.invoices_created = stats.invoices_created.saturating_add(1);
@@ -1099,6 +1211,7 @@ impl InvoiceEscrowContract {
 
         invoice.funded_amount = new_funded;
         invoice.status = EscrowStatus::Active;
+        append_audit(&env, invoice_id, symbol_short!("deposited"), Some(payer.clone()), amount);
 
         emit_deposited(&env, invoice_id, &payer, amount, new_funded);
 
@@ -1142,6 +1255,7 @@ impl InvoiceEscrowContract {
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
+            || invoice.status == EscrowStatus::Expired
         {
             return Err(Error::InvalidStatus);
         }
@@ -1163,6 +1277,124 @@ impl InvoiceEscrowContract {
         );
 
         Ok(())
+    }
+
+    /// Mark an unfunded escrow as expired once its deadline has passed.
+    /// Anyone may call this transition; refunds or cleanup can follow in a
+    /// separate bounded call.
+    pub fn expire_invoice(env: Env, invoice_id: u64) -> Result<(), Error> {
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        if invoice.status != EscrowStatus::Pending && invoice.status != EscrowStatus::Active {
+            return Err(Error::InvalidStatus);
+        }
+        if env.ledger().timestamp() <= invoice.deadline {
+            return Err(Error::DeadlineNotPassed);
+        }
+        invoice.status = EscrowStatus::Expired;
+        save_invoice(&env, invoice_id, &invoice);
+        append_audit(&env, invoice_id, symbol_short!("expired"), None, invoice.funded_amount);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("expired"), invoice_id),
+            (invoice.deadline, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Return whether an invoice has passed its deadline and is still open.
+    pub fn is_expired(env: Env, invoice_id: u64) -> bool {
+        get_invoice(&env, invoice_id).map_or(false, |invoice| {
+            (invoice.status == EscrowStatus::Pending || invoice.status == EscrowStatus::Active)
+                && env.ledger().timestamp() > invoice.deadline
+        })
+    }
+
+    /// Refund the supplied payer set for an expired escrow and retain a
+    /// compact archive record. The payer list bounds work per transaction.
+    pub fn cleanup_expired(
+        env: Env,
+        invoice_id: u64,
+        payers: Vec<Address>,
+    ) -> Result<EscrowArchive, Error> {
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        if invoice.status == EscrowStatus::Pending || invoice.status == EscrowStatus::Active {
+            if env.ledger().timestamp() <= invoice.deadline {
+                return Err(Error::DeadlineNotPassed);
+            }
+            invoice.status = EscrowStatus::Expired;
+        } else if invoice.status != EscrowStatus::Expired {
+            return Err(Error::InvalidStatus);
+        }
+
+        let token_client = token::Client::new(&env, &invoice.token);
+        let mut cleaned_amount = 0i128;
+        for payer in payers.iter() {
+            let amount: i128 = env.storage().persistent().get(&deposit_key(invoice_id, &payer)).unwrap_or(0);
+            if amount > 0 {
+                env.storage().persistent().remove(&deposit_key(invoice_id, &payer));
+                token_client.transfer(&env.current_contract_address(), &payer, &amount);
+                cleaned_amount = cleaned_amount.saturating_add(amount);
+                emit_refunded(&env, invoice_id, &payer, amount, &RefundReason::DeadlineExpired);
+                append_audit(&env, invoice_id, symbol_short!("cleaned"), Some(payer.clone()), amount);
+            }
+        }
+        invoice.status = EscrowStatus::Refunded;
+        invoice.refund_reason = OptionalRefundReason::Some(RefundReason::DeadlineExpired);
+        save_invoice(&env, invoice_id, &invoice);
+        let archive = EscrowArchive {
+            invoice_id,
+            expired_at: env.ledger().timestamp(),
+            total_amount: invoice.total_amount,
+            funded_amount: invoice.funded_amount,
+            cleaned_amount,
+        };
+        env.storage().persistent().set(&archive_key(invoice_id), &archive);
+        let mut stats = get_global_stats(&env);
+        stats.invoices_refunded = stats.invoices_refunded.saturating_add(1);
+        stats.total_refunded_volume = stats.total_refunded_volume.saturating_add(cleaned_amount);
+        save_global_stats(&env, &stats);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("cleaned"), invoice_id),
+            cleaned_amount,
+        );
+        Ok(archive)
+    }
+
+    /// Return the archived summary for a cleaned-up escrow.
+    pub fn get_escrow_archive(env: Env, invoice_id: u64) -> Option<EscrowArchive> {
+        env.storage().persistent().get(&archive_key(invoice_id))
+    }
+
+    /// Return a bounded slice of the most recent audit records. `start` is
+    /// the monotonically increasing sequence number and `limit` is capped to
+    /// the retention window.
+    pub fn get_audit_trail(env: Env, invoice_id: u64, start: u32, limit: u32) -> Vec<EscrowAuditEntry> {
+        let count: u32 = env.storage().persistent().get(&audit_count_key(invoice_id)).unwrap_or(0);
+        let first = start.max(count.saturating_sub(MAX_AUDIT_ENTRIES));
+        let end = first.saturating_add(limit.min(MAX_AUDIT_ENTRIES)).min(count);
+        let mut entries = Vec::new(&env);
+        let mut sequence = first;
+        while sequence < end {
+            if let Some(entry) = env.storage().persistent().get(&audit_key(invoice_id, sequence)) {
+                entries.push_back(entry);
+            }
+            sequence = sequence.saturating_add(1);
+        }
+        entries
+    }
+
+    /// Return the total number of audit records written for an invoice.
+    pub fn get_audit_count(env: Env, invoice_id: u64) -> u32 {
+        env.storage().persistent().get(&audit_count_key(invoice_id)).unwrap_or(0)
+    }
+
+    /// Compatibility alias for callers that name the operation explicitly as
+    /// archiving rather than cleanup.
+    pub fn archive_expired(
+        env: Env,
+        invoice_id: u64,
+        payers: Vec<Address>,
+    ) -> Result<EscrowArchive, Error> {
+        Self::cleanup_expired(env, invoice_id, payers)
     }
 
     /// Refund all depositors after the deadline passes without full funding.
@@ -1196,6 +1428,7 @@ impl InvoiceEscrowContract {
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
+            || invoice.status == EscrowStatus::Expired
         {
             return Err(Error::InvalidStatus);
         }
@@ -1222,6 +1455,7 @@ impl InvoiceEscrowContract {
                     .remove(&deposit_key(invoice_id, &payer));
                 token_client.transfer(&env.current_contract_address(), &payer, &amount);
                 emit_refunded(&env, invoice_id, &payer, amount, &reason);
+                append_audit(&env, invoice_id, symbol_short!("refunded"), Some(payer.clone()), amount);
                 total_refunded = total_refunded.saturating_add(amount);
             }
         }
@@ -1303,6 +1537,7 @@ impl InvoiceEscrowContract {
         if invoice.status == EscrowStatus::Released
             || invoice.status == EscrowStatus::Refunded
             || invoice.status == EscrowStatus::Cancelled
+            || invoice.status == EscrowStatus::Expired
         {
             return Err(Error::InvalidStatus);
         }
@@ -1310,6 +1545,7 @@ impl InvoiceEscrowContract {
         // --- Mutations begin here. ---
         invoice.status = EscrowStatus::Cancelled;
         save_invoice(&env, invoice_id, &invoice);
+        append_audit(&env, invoice_id, symbol_short!("cancelled"), Some(admin.clone()), invoice.funded_amount);
 
         let mut stats = get_global_stats(&env);
         stats.invoices_cancelled = stats.invoices_cancelled.saturating_add(1);
@@ -1771,6 +2007,7 @@ impl InvoiceEscrowContract {
                 if invoice.status == EscrowStatus::Released
                     || invoice.status == EscrowStatus::Refunded
                     || invoice.status == EscrowStatus::Cancelled
+                    || invoice.status == EscrowStatus::Expired
                 {
                     return Err(Error::InvalidStatus);
                 }
@@ -1783,6 +2020,7 @@ impl InvoiceEscrowContract {
                 if invoice.status == EscrowStatus::Released
                     || invoice.status == EscrowStatus::Refunded
                     || invoice.status == EscrowStatus::Cancelled
+                    || invoice.status == EscrowStatus::Expired
                 {
                     return Err(Error::InvalidStatus);
                 }
@@ -2652,6 +2890,48 @@ impl InvoiceEscrowContract {
     /// their lifecycle. Intended for off-chain dashboards / trend reports.
     pub fn get_global_stats(env: Env) -> GlobalStats {
         get_global_stats(&env)
+    }
+
+    /// Return derived counters suitable for an escrow dashboard.
+    pub fn get_analytics(env: Env) -> EscrowAnalytics {
+        let stats = get_global_stats(&env);
+        let terminal = stats.invoices_released
+            .saturating_add(stats.invoices_refunded)
+            .saturating_add(stats.invoices_cancelled);
+        let invoices_active = stats.invoices_created.saturating_sub(terminal);
+        let release_rate_bps = if stats.invoices_created == 0 {
+            0
+        } else {
+            ((stats.invoices_released.saturating_mul(10_000)) / stats.invoices_created) as u32
+        };
+        EscrowAnalytics {
+            invoices_created: stats.invoices_created,
+            invoices_active,
+            invoices_released: stats.invoices_released,
+            invoices_refunded: stats.invoices_refunded,
+            invoices_cancelled: stats.invoices_cancelled,
+            total_released_volume: stats.total_released_volume,
+            total_refunded_volume: stats.total_refunded_volume,
+            total_fees_collected: stats.total_fees_collected,
+            release_rate_bps,
+        }
+    }
+
+    /// Build a cumulative analytics report for the requested ledger-time
+    /// window. Historical per-invoice counters are intentionally not stored;
+    /// indexers can use the emitted lifecycle events for exact time slicing.
+    pub fn generate_report(env: Env, from: u64, to: u64) -> EscrowReport {
+        EscrowReport {
+            from,
+            to,
+            generated_at: env.ledger().timestamp(),
+            analytics: Self::get_analytics(env.clone()),
+        }
+    }
+
+    /// Alias for clients that use an explicit escrow prefix in query names.
+    pub fn get_escrow_analytics(env: Env) -> EscrowAnalytics {
+        Self::get_analytics(env)
     }
 
     /// Build a read-only compliance/audit snapshot for a single invoice,
