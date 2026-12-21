@@ -62,8 +62,10 @@ pub enum LogEventKind {
     UpgradeEvent = 4,
     /// A rate-limiting event (limit hit, backoff applied).
     RateLimitEvent = 5,
+    /// An access-control decision (role grant/revoke, permission denied).
+    AccessControl = 6,
     /// Any other event not covered above.
-    Other = 6,
+    Other = 7,
 }
 
 /// A single compliance log entry.
@@ -99,8 +101,22 @@ pub struct AuditStats {
     pub total_appended: u64,
     /// Total entries purged via retention sweeps.
     pub total_purged: u64,
-    /// Count of entries per `LogEventKind` discriminant (0–6).
+    /// Count of entries per `LogEventKind` discriminant (0–7).
     pub counts_by_kind: Map<u32, u64>,
+}
+
+/// Outcome of an access-control decision recorded in the audit log.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessDecision {
+    /// The actor was granted a role.
+    RoleGranted = 0,
+    /// A role was revoked from the actor.
+    RoleRevoked = 1,
+    /// The actor was permitted to perform the requested operation.
+    Allowed = 2,
+    /// The actor was denied the requested operation.
+    Denied = 3,
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +302,137 @@ pub fn append(
 }
 
 // ---------------------------------------------------------------------------
+// Access-control audit helpers
+// ---------------------------------------------------------------------------
+
+/// Record an access-control decision in the compliance log.
+///
+/// Convenience wrapper around [`append`] used by the access-control module so
+/// that every role grant, revocation and permission check (allowed or denied)
+/// is captured in the tamper-evident audit trail.
+///
+/// - `actor` — the address that initiated the action (admin for grants, the
+///   subject for denials).
+/// - `target` — the address the decision applies to (the role holder).
+/// - `role` — short tag for the role involved (e.g. `admin`, `operator`).
+/// - `permission` — short tag for the permission checked (e.g. `pause`).
+/// - `decision` — the outcome of the access decision.
+///
+/// Returns the assigned sequence number.
+pub fn record_access_decision(
+    env: &Env,
+    actor: &Address,
+    target: &Address,
+    role: Symbol,
+    permission: Symbol,
+    decision: AccessDecision,
+) -> u64 {
+    let action = match decision {
+        AccessDecision::RoleGranted => symbol_short!("ac_grant"),
+        AccessDecision::RoleRevoked => symbol_short!("ac_revoke"),
+        AccessDecision::Allowed => symbol_short!("ac_allow"),
+        AccessDecision::Denied => symbol_short!("ac_deny"),
+    };
+    let note = String::from_str(env, &format_access_note(env, &role, &permission, decision));
+    let seq = append(
+        env,
+        LogEventKind::AccessControl,
+        action,
+        actor,
+        0,
+        None,
+        note,
+    );
+    emit_access_decision(env, seq, actor, target, &role, &permission, decision);
+    seq
+}
+
+/// Convenience helper: record a role grant.
+pub fn record_role_granted(
+    env: &Env,
+    admin: &Address,
+    target: &Address,
+    role: Symbol,
+) -> u64 {
+    record_access_decision(
+        env,
+        admin,
+        target,
+        role,
+        symbol_short!("grant"),
+        AccessDecision::RoleGranted,
+    )
+}
+
+/// Convenience helper: record a role revocation.
+pub fn record_role_revoked(
+    env: &Env,
+    admin: &Address,
+    target: &Address,
+    role: Symbol,
+) -> u64 {
+    record_access_decision(
+        env,
+        admin,
+        target,
+        role,
+        symbol_short!("revoke"),
+        AccessDecision::RoleRevoked,
+    )
+}
+
+/// Convenience helper: record a permission denial.
+pub fn record_permission_denied(
+    env: &Env,
+    actor: &Address,
+    role: Symbol,
+    permission: Symbol,
+) -> u64 {
+    record_access_decision(
+        env,
+        actor,
+        actor,
+        role,
+        permission,
+        AccessDecision::Denied,
+    )
+}
+
+fn format_access_note(
+    env: &Env,
+    role: &Symbol,
+    permission: &Symbol,
+    decision: AccessDecision,
+) -> String {
+    let outcome = match decision {
+        AccessDecision::RoleGranted => "granted",
+        AccessDecision::RoleRevoked => "revoked",
+        AccessDecision::Allowed => "allowed",
+        AccessDecision::Denied => "denied",
+    };
+    let role_str = symbol_to_str(env, role);
+    let perm_str = symbol_to_str(env, permission);
+    let mut out = String::from_str(env, outcome);
+    out.push_str(&role_str);
+    out.push_str(&String::from_str(env, ":"));
+    out.push_str(&perm_str);
+    out
+}
+
+fn symbol_to_str(env: &Env, sym: &Symbol) -> String {
+    let mut buf = [0u8; 32];
+    let len = sym.to_symbol().len() as usize;
+    let _ = env;
+    // Symbols are short ASCII tags; render them into a String.
+    let s = sym.to_symbol();
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    let _ = len;
+    String::from_str(env, core::str::from_utf8(&buf[..n]).unwrap_or(""))
+}
+
+// ---------------------------------------------------------------------------
 // Read API
 // ---------------------------------------------------------------------------
 
@@ -422,5 +569,27 @@ fn emit_reader_removed(env: &Env, admin: &Address, reader: &Address) {
     env.events().publish(
         (symbol_short!("al"), symbol_short!("rdr_del")),
         (admin.clone(), reader.clone()),
+    );
+}
+
+fn emit_access_decision(
+    env: &Env,
+    seq: u64,
+    actor: &Address,
+    target: &Address,
+    role: &Symbol,
+    permission: &Symbol,
+    decision: AccessDecision,
+) {
+    env.events().publish(
+        (symbol_short!("al"), symbol_short!("ac_dec")),
+        (
+            seq,
+            actor.clone(),
+            target.clone(),
+            role.clone(),
+            permission.clone(),
+            decision as u32,
+        ),
     );
 }

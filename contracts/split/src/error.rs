@@ -189,6 +189,38 @@ pub enum ContractError {
     NoPendingProposal = 84,
     /// Caller has already approved the pending change proposal.
     ProposalAlreadyApproved = 85,
+    /// Issue #1332: Caller does not hold the permission required for this operation.
+    PermissionDenied = 86,
+    /// Issue #1332: The requested role is not defined in the access control registry.
+    RoleNotFound = 87,
+    /// Issue #1332: The caller attempted to grant a role they are not permitted to grant.
+    RoleGrantNotAllowed = 88,
+    /// Issue #1332: The caller attempted to revoke a role they are not permitted to revoke.
+    RoleRevokeNotAllowed = 89,
+    /// Issue #1332: The caller attempted to remove the last remaining admin role.
+    LastAdminCannotBeRemoved = 90,
+    /// Issue #1334: Rate limit exceeded; retry after the indicated number of ledgers.
+    RateLimitExceededWithRetry = 91,
+    /// Issue #1334: The rate limit configuration supplied is invalid (e.g. zero window or limit).
+    InvalidRateLimitConfig = 92,
+    /// Issue #1334: The caller is currently throttled and must wait before retrying.
+    Throttled = 93,
+    /// Issue #1335: A contract state invariant was violated.
+    InvariantViolation = 94,
+    /// Issue #1335: The stored contract state failed validation checks.
+    InvalidContractState = 95,
+    /// Issue #1335: State recovery could not be completed from the available checkpoint.
+    StateRecoveryFailed = 96,
+    /// Issue #1335: No valid state checkpoint exists to recover from.
+    StateCheckpointNotFound = 97,
+    /// Issue #1336: Transaction input failed validation.
+    InvalidTransactionInput = 98,
+    /// Issue #1336: Transaction logic verification failed.
+    TransactionLogicViolation = 99,
+    /// Issue #1336: Transaction failed a safety check and was rejected.
+    TransactionSafetyCheckFailed = 100,
+    /// Issue #1336: Transaction validation could not be completed.
+    TransactionValidationFailed = 101,
 }
 
 /// Issue #952: Human-readable, actionable recovery suggestions for every
@@ -459,6 +491,54 @@ pub mod recovery {
             }
             ContractError::ProposalAlreadyApproved => {
                 "Caller has already approved this proposal; wait for other collaborators to approve."
+            }
+            ContractError::PermissionDenied => {
+                "The caller lacks the permission required for this operation; request the appropriate role."
+            }
+            ContractError::RoleNotFound => {
+                "The requested role is not defined; use a role registered in the access control system."
+            }
+            ContractError::RoleGrantNotAllowed => {
+                "The caller is not permitted to grant this role; ask an admin to perform the grant."
+            }
+            ContractError::RoleRevokeNotAllowed => {
+                "The caller is not permitted to revoke this role; ask an admin to perform the revocation."
+            }
+            ContractError::LastAdminCannotBeRemoved => {
+                "At least one admin must remain; grant the admin role to another address first."
+            }
+            ContractError::RateLimitExceededWithRetry => {
+                "Rate limit exceeded; wait for the retry-after window to elapse before retrying."
+            }
+            ContractError::InvalidRateLimitConfig => {
+                "Provide a rate limit configuration with a positive limit and window."
+            }
+            ContractError::Throttled => {
+                "The caller is currently throttled; wait before retrying the operation."
+            }
+            ContractError::InvariantViolation => {
+                "A contract state invariant was violated; inspect the state and repair it before retrying."
+            }
+            ContractError::InvalidContractState => {
+                "The stored contract state failed validation; run state recovery or contact the admin."
+            }
+            ContractError::StateRecoveryFailed => {
+                "State recovery failed; verify the checkpoint data and retry recovery."
+            }
+            ContractError::StateCheckpointNotFound => {
+                "No valid state checkpoint exists; create a checkpoint before attempting recovery."
+            }
+            ContractError::InvalidTransactionInput => {
+                "One or more transaction inputs are invalid; correct the inputs and retry."
+            }
+            ContractError::TransactionLogicViolation => {
+                "The transaction failed logic verification; review the operation sequence and retry."
+            }
+            ContractError::TransactionSafetyCheckFailed => {
+                "The transaction failed a safety check; resolve the reported issue before retrying."
+            }
+            ContractError::TransactionValidationFailed => {
+                "Transaction validation could not be completed; retry or contact the admin."
             }
         }
     }

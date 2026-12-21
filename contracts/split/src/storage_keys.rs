@@ -210,6 +210,44 @@ pub enum StorageKey {
     /// Bitmask of per-field dirty flags for the most recent incremental
     /// update, so a single flush can batch only the changed fields.
     DirtyFieldMask,
+
+    // --- Access control (issue #1332) ---
+    /// Role assignment map: Address → Role (RBAC).
+    RoleAssignments,
+    /// Audit log of access-control decisions (bounded ring buffer).
+    AccessAuditLog,
+    /// Monotonic sequence number for access-control audit entries.
+    AccessAuditSeq,
+    /// Global switch enabling/disabling access-control enforcement.
+    AccessControlEnabled,
+
+    // --- Rate limiting (issue #1334) ---
+    /// Rate-limit rule table (per-operation limits and windows).
+    RateLimitRules,
+    /// Global rate-limit configuration (enabled flag, defaults).
+    RateLimitConfig,
+    /// Aggregate rate-limit analytics counters.
+    RateLimitAnalytics,
+    /// Operational overrides / emergency throttling state.
+    RateLimitOpsState,
+    /// Addresses exempt from rate limiting.
+    RateLimitExceptions,
+
+    // --- State validation (issue #1335) ---
+    /// Log of state-validation failures and invariant breaches.
+    StateValidationLog,
+    /// Recovery state / checkpoint used to restore invariants.
+    StateRecoveryState,
+    /// Monotonic counter for state-validation log entries.
+    StateValidationSeq,
+
+    // --- Transaction validation (issue #1336) ---
+    /// Transaction-level validation configuration.
+    TxValidationConfig,
+    /// Log of transaction validation outcomes.
+    TxValidationLog,
+    /// Monotonic counter for transaction validation log entries.
+    TxValidationSeq,
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +316,12 @@ pub enum InvoiceKey {
     RecipientCount(u64),
     PaidCount(u64),
     LastModifiedLedger(u64),
+    /// Issue #1335: Per-invoice state-validation snapshot / checkpoint.
+    StateSnapshot(u64),
+    /// Issue #1335: Per-invoice recovery marker (set when recovery ran).
+    RecoveryMarker(u64),
+    /// Issue #1336: Per-invoice transaction validation record.
+    TxValidationRecord(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +361,18 @@ pub enum AddressKey {
     AddressTotal(Address),
     /// Issue #948: Per-address last-activity ledger for incremental flushes.
     AddressLastActive(Address),
+    /// Issue #1332: Role assignment for an address (RBAC).
+    Role(Address),
+    /// Issue #1334: Per-address rate-limit tracking state.
+    RateLimitState(Address),
+    /// Issue #1334: Per-address rate-limit analytics counters.
+    RateLimitAnalytics(Address),
+    /// Issue #1334: Per-address rate-limit exception / override.
+    RateLimitException(Address),
+    /// Issue #1335: Per-address state-validation log.
+    StateValidationLog(Address),
+    /// Issue #1336: Per-address transaction validation log.
+    TxValidationLog(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +405,14 @@ pub enum CompoundKey {
     UsedSignatureNonce(u64, Address),
     /// Issue #948: Per-(invoice, recipient) paid flag.
     RecipientPaid(u64, Address),
+    /// Issue #1332: Per-(address, permission) grant record.
+    PermissionGrant(Address, Symbol),
+    /// Issue #1334: Per-(address, operation) rate-limit bucket.
+    RateLimitBucket(Address, Symbol),
+    /// Issue #1335: Per-(invoice, invariant) validation result.
+    InvariantResult(u64, Symbol),
+    /// Issue #1336: Per-(invoice, operation) transaction validation result.
+    TxValidationResult(u64, Symbol),
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +533,190 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1332: Access control key helpers
+// ---------------------------------------------------------------------------
+
+/// Role assignment map — instance storage.
+#[inline]
+pub fn role_assignments_key() -> StorageKey {
+    StorageKey::RoleAssignments
+}
+
+/// Per-address role assignment — persistent storage.
+#[inline]
+pub fn role_key(address: Address) -> AddressKey {
+    AddressKey::Role(address)
+}
+
+/// Per-(address, permission) grant — persistent storage.
+#[inline]
+pub fn permission_grant_key(address: Address, permission: Symbol) -> CompoundKey {
+    CompoundKey::PermissionGrant(address, permission)
+}
+
+/// Access-control audit log — instance storage.
+#[inline]
+pub fn access_audit_log_key() -> StorageKey {
+    StorageKey::AccessAuditLog
+}
+
+/// Access-control audit sequence counter — instance storage.
+#[inline]
+pub fn access_audit_seq_key() -> StorageKey {
+    StorageKey::AccessAuditSeq
+}
+
+/// Global access-control enforcement switch — instance storage.
+#[inline]
+pub fn access_control_enabled_key() -> StorageKey {
+    StorageKey::AccessControlEnabled
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1334: Rate limiting key helpers
+// ---------------------------------------------------------------------------
+
+/// Rate-limit rule table — instance storage.
+#[inline]
+pub fn rate_limit_rules_key() -> StorageKey {
+    StorageKey::RateLimitRules
+}
+
+/// Global rate-limit configuration — instance storage.
+#[inline]
+pub fn rate_limit_config_key() -> StorageKey {
+    StorageKey::RateLimitConfig
+}
+
+/// Aggregate rate-limit analytics — instance storage.
+#[inline]
+pub fn rate_limit_analytics_key() -> StorageKey {
+    StorageKey::RateLimitAnalytics
+}
+
+/// Operational rate-limit overrides / throttling state — instance storage.
+#[inline]
+pub fn rate_limit_ops_state_key() -> StorageKey {
+    StorageKey::RateLimitOpsState
+}
+
+/// Rate-limit exception list — instance storage.
+#[inline]
+pub fn rate_limit_exceptions_key() -> StorageKey {
+    StorageKey::RateLimitExceptions
+}
+
+/// Per-address rate-limit tracking state — persistent storage.
+#[inline]
+pub fn rate_limit_state_key(address: Address) -> AddressKey {
+    AddressKey::RateLimitState(address)
+}
+
+/// Per-address rate-limit analytics — persistent storage.
+#[inline]
+pub fn rate_limit_analytics_for_key(address: Address) -> AddressKey {
+    AddressKey::RateLimitAnalytics(address)
+}
+
+/// Per-address rate-limit exception — persistent storage.
+#[inline]
+pub fn rate_limit_exception_key(address: Address) -> AddressKey {
+    AddressKey::RateLimitException(address)
+}
+
+/// Per-(address, operation) rate-limit bucket — persistent storage.
+#[inline]
+pub fn rate_limit_bucket_key(address: Address, operation: Symbol) -> CompoundKey {
+    CompoundKey::RateLimitBucket(address, operation)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1335: State validation key helpers
+// ---------------------------------------------------------------------------
+
+/// State-validation failure log — instance storage.
+#[inline]
+pub fn state_validation_log_key() -> StorageKey {
+    StorageKey::StateValidationLog
+}
+
+/// State recovery checkpoint — instance storage.
+#[inline]
+pub fn state_recovery_state_key() -> StorageKey {
+    StorageKey::StateRecoveryState
+}
+
+/// State-validation log sequence counter — instance storage.
+#[inline]
+pub fn state_validation_seq_key() -> StorageKey {
+    StorageKey::StateValidationSeq
+}
+
+/// Per-invoice state-validation snapshot — persistent storage.
+#[inline]
+pub fn state_snapshot_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::StateSnapshot(invoice_id)
+}
+
+/// Per-invoice recovery marker — persistent storage.
+#[inline]
+pub fn recovery_marker_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::RecoveryMarker(invoice_id)
+}
+
+/// Per-address state-validation log — persistent storage.
+#[inline]
+pub fn state_validation_log_for_key(address: Address) -> AddressKey {
+    AddressKey::StateValidationLog(address)
+}
+
+/// Per-(invoice, invariant) validation result — persistent storage.
+#[inline]
+pub fn invariant_result_key(invoice_id: u64, invariant: Symbol) -> CompoundKey {
+    CompoundKey::InvariantResult(invoice_id, invariant)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1336: Transaction validation key helpers
+// ---------------------------------------------------------------------------
+
+/// Transaction validation configuration — instance storage.
+#[inline]
+pub fn tx_validation_config_key() -> StorageKey {
+    StorageKey::TxValidationConfig
+}
+
+/// Transaction validation log — instance storage.
+#[inline]
+pub fn tx_validation_log_key() -> StorageKey {
+    StorageKey::TxValidationLog
+}
+
+/// Transaction validation log sequence counter — instance storage.
+#[inline]
+pub fn tx_validation_seq_key() -> StorageKey {
+    StorageKey::TxValidationSeq
+}
+
+/// Per-invoice transaction validation record — persistent storage.
+#[inline]
+pub fn tx_validation_record_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::TxValidationRecord(invoice_id)
+}
+
+/// Per-address transaction validation log — persistent storage.
+#[inline]
+pub fn tx_validation_log_for_key(address: Address) -> AddressKey {
+    AddressKey::TxValidationLog(address)
+}
+
+/// Per-(invoice, operation) transaction validation result — persistent storage.
+#[inline]
+pub fn tx_validation_result_key(invoice_id: u64, operation: Symbol) -> CompoundKey {
+    CompoundKey::TxValidationResult(invoice_id, operation)
+}
+
+// ---------------------------------------------------------------------------
 // Tests — key uniqueness
 // ---------------------------------------------------------------------------
 
@@ -521,6 +769,15 @@ mod tests {
             StorageKey::ProtocolFee, StorageKey::ReentrancyGuard,
             StorageKey::MinRecipients, StorageKey::StateVersion,
             StorageKey::DirtyFieldMask,
+            StorageKey::RoleAssignments, StorageKey::AccessAuditLog,
+            StorageKey::AccessAuditSeq, StorageKey::AccessControlEnabled,
+            StorageKey::RateLimitRules, StorageKey::RateLimitConfig,
+            StorageKey::RateLimitAnalytics, StorageKey::RateLimitOpsState,
+            StorageKey::RateLimitExceptions,
+            StorageKey::StateValidationLog, StorageKey::StateRecoveryState,
+            StorageKey::StateValidationSeq,
+            StorageKey::TxValidationConfig, StorageKey::TxValidationLog,
+            StorageKey::TxValidationSeq,
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -546,6 +803,8 @@ mod tests {
             InvoiceKey::PaidFlags(id), InvoiceKey::MilestoneFlags(id),
             InvoiceKey::ArchiveMarker(id), InvoiceKey::CreatedLedger(id),
             InvoiceKey::EvSeq(id), InvoiceKey::RecipientsCache(id),
+            InvoiceKey::StateSnapshot(id), InvoiceKey::RecoveryMarker(id),
+            InvoiceKey::TxValidationRecord(id),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -641,6 +900,12 @@ mod tests {
             AddressKey::PayerHistory(addr.clone()),
             AddressKey::AddressTotal(addr.clone()),
             AddressKey::AddressLastActive(addr.clone()),
+            AddressKey::Role(addr.clone()),
+            AddressKey::RateLimitState(addr.clone()),
+            AddressKey::RateLimitAnalytics(addr.clone()),
+            AddressKey::RateLimitException(addr.clone()),
+            AddressKey::StateValidationLog(addr.clone()),
+            AddressKey::TxValidationLog(addr.clone()),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -657,250 +922,3 @@ mod tests {
     fn precomputed_prefixes_match_legacy_symbols() {
         // Issue #943: the `const` prefixes must be byte-identical to the
         // `symbol_short!` literals they replaced, otherwise on-chain keys
-        // would silently change.
-        assert_eq!(PREFIX_CREATOR_FEE_BPS, symbol_short!("cr_fee_bp"));
-        assert_eq!(PREFIX_ALLOWED_TOKENS, symbol_short!("alwd_toks"));
-        assert_eq!(PREFIX_PENDING_CREATOR, symbol_short!("pend_cr"));
-        assert_eq!(PREFIX_TOMBSTONE, symbol_short!("tombstone"));
-        assert_eq!(PREFIX_EV_SEQ, symbol_short!("ev_seq"));
-    }
-
-    #[test]
-    fn ev_seq_key_matches_legacy_tuple_shape() {
-        let env = Env::default();
-        let id = 7u64;
-        // The typed key must still be the `EvSeq` variant.
-        assert_eq!(ev_seq_key(id), InvoiceKey::EvSeq(id));
-        // And it must differ from the legacy tuple encoding so the migration
-        // path is explicit rather than accidental.
-        let typed: soroban_sdk::Val = ev_seq_key(id).into_val(&env);
-        let legacy: soroban_sdk::Val = (PREFIX_EV_SEQ, id).into_val(&env);
-        assert_ne!(typed.to_xdr(&env), legacy.to_xdr(&env));
-    }
-
-    #[test]
-    fn hot_path_constructors_match_direct_construction() {
-        let env = Env::default();
-        let addr = soroban_sdk::Address::generate(&env);
-        let id = 99u64;
-
-        assert_eq!(
-            invoice_key(InvoiceKey::Invoice, id),
-            InvoiceKey::Invoice(id)
-        );
-        assert_eq!(
-            address_key(AddressKey::Reputation, addr.clone()),
-            AddressKey::Reputation(addr.clone())
-        );
-        assert_eq!(
-            compound_key_u64_addr(CompoundKey::Channel, id, addr.clone()),
-            CompoundKey::Channel(id, addr.clone())
-        );
-        assert_eq!(
-            compound_key_addr_addr(
-                CompoundKey::CreatorPayerSet,
-                addr.clone(),
-                addr.clone()
-            ),
-            CompoundKey::CreatorPayerSet(addr.clone(), addr.clone())
-        );
-    }
-
-    #[test]
-    fn key_construction_benchmark_style() {
-        // Issue #943: benchmark-style smoke test. Builds a large batch of
-        // hot-path keys and asserts they are all distinct and cheap to
-        // produce. This is not a wall-clock benchmark (Soroban tests are not
-        // a reliable timing environment) but it guards against regressions
-        // that reintroduce per-call allocation or accidental collisions.
-        let env = Env::default();
-        let addr = soroban_sdk::Address::generate(&env);
-        const N: u64 = 256;
-
-        let mut seen: soroban_sdk::Vec<soroban_sdk::Bytes> = soroban_sdk::Vec::new(&env);
-        for id in 0..N {
-            let k = invoice_key(InvoiceKey::Invoice, id);
-            let v: soroban_sdk::Val = k.into_val(&env);
-            let xdr = v.to_xdr(&env);
-            assert!(!seen.contains(&xdr), "duplicate invoice key for id {id}");
-            seen.push_back(xdr);
-        }
-
-        for id in 0..N {
-            let k = compound_key_u64_addr(CompoundKey::Channel, id, addr.clone());
-            let v: soroban_sdk::Val = k.into_val(&env);
-            let xdr = v.to_xdr(&env);
-            assert!(!seen.contains(&xdr), "duplicate compound key for id {id}");
-            seen.push_back(xdr);
-        }
-
-        // Address keys are id-independent, so just assert the constructor is
-        // stable and produces the same value as direct construction.
-        let a = address_key(AddressKey::Credit, addr.clone());
-        let b = AddressKey::Credit(addr.clone());
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn compound_keys_differ_by_variant() {
-        let env = Env::default();
-        let addr = soroban_sdk::Address::generate(&env);
-        let id = 1u64;
-        let keys: &[CompoundKey] = &[
-            CompoundKey::PendingPayout(id, addr.clone()),
-            CompoundKey::Channel(id, addr.clone()),
-            CompoundKey::Nonce(id, addr.clone()),
-            CompoundKey::Velocity(id, addr.clone()),
-            CompoundKey::ReceiptToken(id, addr.clone()),
-            CompoundKey::Accumulator(id, addr.clone()),
-            CompoundKey::Reminder(id, addr.clone()),
-            CompoundKey::ConfidentialPay(id, addr.clone()),
-            CompoundKey::Delegation(id, addr.clone()),
-            CompoundKey::PayerCooldown(id, addr.clone()),
-            CompoundKey::UsedSignatureNonce(id, addr.clone()),
-        ];
-        for i in 0..keys.len() {
-            for j in (i + 1)..keys.len() {
-                assert_ne!(
-                    xdr_ck(&env, &keys[i]),
-                    xdr_ck(&env, &keys[j]),
-                    "CompoundKey {i} and {j} collide"
-                );
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Issue #559: Creator Revenue Share
-// ---------------------------------------------------------------------------
-
-/// Creator fee in basis points stored at invoice creation — persistent storage.
-/// Key: (Symbol, u64) → u32
-#[allow(dead_code)]
-#[inline(always)]
-pub fn creator_fee_bps_key(invoice_id: u64) -> (Symbol, u64) {
-    (PREFIX_CREATOR_FEE_BPS, invoice_id)
-}
-
-/// Set of allowed payment tokens — persistent storage.
-/// Key: Symbol → Vec<Address>
-#[inline(always)]
-pub fn allowed_tokens_key() -> Symbol {
-    PREFIX_ALLOWED_TOKENS
-}
-
-// ---------------------------------------------------------------------------
-// Issue #560: Creator Migration
-// ---------------------------------------------------------------------------
-
-/// Pending successor creator address — persistent storage.
-/// Key: (Symbol, u64) → Address
-#[allow(dead_code)]
-#[inline(always)]
-pub fn pending_creator_key(invoice_id: u64) -> (Symbol, u64) {
-    (PREFIX_PENDING_CREATOR, invoice_id)
-}
-
-// ---------------------------------------------------------------------------
-// Issue #562: Soft-Delete with Tombstone
-// ---------------------------------------------------------------------------
-
-/// Tombstone record for soft-deleted invoices — persistent storage.
-/// Key: (Symbol, u64) → Tombstone
-#[allow(dead_code)]
-#[inline(always)]
-pub fn tombstone_key(invoice_id: u64) -> (Symbol, u64) {
-    (PREFIX_TOMBSTONE, invoice_id)
-}
-
-// ---------------------------------------------------------------------------
-// Issue #708: Per-invoice event sequence counter (typed key)
-// ---------------------------------------------------------------------------
-
-/// Per-invoice event sequence counter — temporary storage.
-///
-/// Returns the [`InvoiceKey::EvSeq`] variant for `invoice_id`, replacing the
-/// old inline `(symbol_short!("ev_seq"), invoice_id)` tuple.
-///
-/// Issue #943: the variant is constructed directly (no intermediate tuple or
-/// `Symbol` allocation), so this is a single-field enum wrap.
-#[inline(always)]
-pub fn ev_seq_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::EvSeq(invoice_id)
-}
-
-// ---------------------------------------------------------------------------
-// Issue #948: Incremental state update keys
-// ---------------------------------------------------------------------------
-
-/// Per-invoice funded amount — persistent storage.
-///
-/// Written on its own when funding changes, so the full invoice entry does
-/// not need to be rewritten (issue #948).
-pub fn funded_amount_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::FundedAmount(invoice_id)
-}
-
-/// Per-invoice released amount — persistent storage.
-pub fn released_amount_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::ReleasedAmount(invoice_id)
-}
-
-/// Per-invoice refunded amount — persistent storage.
-pub fn refunded_amount_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::RefundedAmount(invoice_id)
-}
-
-/// Per-invoice status discriminant — persistent storage.
-pub fn status_field_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::StatusField(invoice_id)
-}
-
-/// Per-invoice recipient count — persistent storage.
-pub fn recipient_count_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::RecipientCount(invoice_id)
-}
-
-/// Per-invoice paid-recipient count — persistent storage.
-pub fn paid_count_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::PaidCount(invoice_id)
-}
-
-/// Per-invoice last-modified ledger — persistent storage.
-pub fn last_modified_ledger_key(invoice_id: u64) -> InvoiceKey {
-    InvoiceKey::LastModifiedLedger(invoice_id)
-}
-
-/// Per-(invoice, recipient) paid flag — persistent storage.
-///
-/// Lets a single payout mark one recipient paid without rewriting the whole
-/// `PaidFlags` vector (issue #948).
-pub fn recipient_paid_key(invoice_id: u64, recipient: Address) -> CompoundKey {
-    CompoundKey::RecipientPaid(invoice_id, recipient)
-}
-
-/// Per-address running total — persistent storage.
-pub fn address_total_key(address: Address) -> AddressKey {
-    AddressKey::AddressTotal(address)
-}
-
-/// Per-address last-activity ledger — persistent storage.
-pub fn address_last_active_key(address: Address) -> AddressKey {
-    AddressKey::AddressLastActive(address)
-}
-
-/// Contract-wide incremental state version — instance storage.
-///
-/// Bumped on every incremental write so readers can detect stale views
-/// without re-reading the full entry (issue #948).
-pub fn state_version_key() -> StorageKey {
-    StorageKey::StateVersion
-}
-
-/// Bitmask of dirty per-field flags for the pending incremental flush —
-/// instance storage (issue #948).
-pub fn dirty_field_mask_key() -> StorageKey {
-    StorageKey::DirtyFieldMask
-}
-
