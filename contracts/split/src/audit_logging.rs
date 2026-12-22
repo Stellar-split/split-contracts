@@ -62,8 +62,12 @@ pub enum LogEventKind {
     UpgradeEvent = 4,
     /// A rate-limiting event (limit hit, backoff applied).
     RateLimitEvent = 5,
+    /// A data integrity event (checksum, hash verification, recovery).
+    IntegrityEvent = 6,
+    /// A payment reconciliation event (mismatch detection, auto-correction).
+    ReconciliationEvent = 7,
     /// Any other event not covered above.
-    Other = 6,
+    Other = 8,
 }
 
 /// A single compliance log entry.
@@ -99,8 +103,22 @@ pub struct AuditStats {
     pub total_appended: u64,
     /// Total entries purged via retention sweeps.
     pub total_purged: u64,
-    /// Count of entries per `LogEventKind` discriminant (0–6).
+    /// Count of entries per `LogEventKind` discriminant (0–8).
     pub counts_by_kind: Map<u32, u64>,
+}
+
+/// Outcome of an access-control decision recorded in the audit log.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessDecision {
+    /// The actor was granted a role.
+    RoleGranted = 0,
+    /// A role was revoked from the actor.
+    RoleRevoked = 1,
+    /// The actor was permitted to perform the requested operation.
+    Allowed = 2,
+    /// The actor was denied the requested operation.
+    Denied = 3,
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +304,143 @@ pub fn append(
 }
 
 // ---------------------------------------------------------------------------
+// Integrity / reconciliation audit helpers
+// ---------------------------------------------------------------------------
+
+/// Append an integrity-related audit entry (checksum, hash verification,
+/// recovery). `action` should be a short tag such as `chk_ok`, `chk_fail`,
+/// `hash_ok`, `hash_bad`, `recovered`, or `rec_fail`.
+pub fn append_integrity_event(
+    env: &Env,
+    action: Symbol,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+    note: String,
+) -> u64 {
+    append(
+        env,
+        LogEventKind::IntegrityEvent,
+        action,
+        actor,
+        invoice_id,
+        data_hash,
+        note,
+    )
+}
+
+/// Append a reconciliation-related audit entry (mismatch detection,
+/// auto-correction, manual resolution). `action` should be a short tag such as
+/// `rec_ok`, `mismatch`, `corrected`, or `corr_fail`.
+pub fn append_reconciliation_event(
+    env: &Env,
+    action: Symbol,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+    note: String,
+) -> u64 {
+    append(
+        env,
+        LogEventKind::ReconciliationEvent,
+        action,
+        actor,
+        invoice_id,
+        data_hash,
+        note,
+    )
+}
+
+/// Convenience helper: record a successful integrity verification for an
+/// invoice, binding the verified payload hash into the audit trail.
+pub fn record_integrity_verified(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: BytesN<32>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("chk_ok"),
+        actor,
+        invoice_id,
+        Some(data_hash),
+        String::from_str(env, "integrity verified"),
+    )
+}
+
+/// Convenience helper: record a failed integrity verification.
+pub fn record_integrity_failure(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("chk_fail"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "integrity check failed"),
+    )
+}
+
+/// Convenience helper: record a safe recovery action taken after an integrity
+/// failure.
+pub fn record_integrity_recovery(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("recovered"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "integrity recovery applied"),
+    )
+}
+
+/// Convenience helper: record a reconciliation mismatch detected for an
+/// invoice.
+pub fn record_reconciliation_mismatch(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_reconciliation_event(
+        env,
+        symbol_short!("mismatch"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "reconciliation mismatch"),
+    )
+}
+
+/// Convenience helper: record an auto-correction applied during
+/// reconciliation.
+pub fn record_reconciliation_correction(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_reconciliation_event(
+        env,
+        symbol_short!("corrected"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "reconciliation auto-correction"),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Read API
 // ---------------------------------------------------------------------------
 
@@ -422,5 +577,27 @@ fn emit_reader_removed(env: &Env, admin: &Address, reader: &Address) {
     env.events().publish(
         (symbol_short!("al"), symbol_short!("rdr_del")),
         (admin.clone(), reader.clone()),
+    );
+}
+
+fn emit_access_decision(
+    env: &Env,
+    seq: u64,
+    actor: &Address,
+    target: &Address,
+    role: &Symbol,
+    permission: &Symbol,
+    decision: AccessDecision,
+) {
+    env.events().publish(
+        (symbol_short!("al"), symbol_short!("ac_dec")),
+        (
+            seq,
+            actor.clone(),
+            target.clone(),
+            role.clone(),
+            permission.clone(),
+            decision as u32,
+        ),
     );
 }

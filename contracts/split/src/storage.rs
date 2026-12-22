@@ -373,6 +373,113 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Payment module storage helpers
+// ---------------------------------------------------------------------------
+//
+// Issues #1329 (webhooks), #1330 (fees), #1331 (reconciliation) and #1337
+// (data integrity) all persist durable records. Every write below goes through
+// the centralized TTL bump helpers so no entry can be written without a TTL
+// extension.
+
+/// Save a fee history entry in persistent storage with a TTL bump.
+pub fn save_fee_history<K, V>(env: &Env, key: K, value: &V)
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val>,
+{
+    save_in_tier(env, StorageTier::Persistent, key, value);
+}
+
+/// Load a fee history entry from persistent storage.
+pub fn load_fee_history<K, V>(env: &Env, key: &K) -> Option<V>
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val> + TryFromVal<Env, Val>,
+{
+    env.storage().persistent().get(key)
+}
+
+/// Save a reconciliation report in persistent storage with a TTL bump.
+pub fn save_reconciliation_report<K, V>(env: &Env, key: K, value: &V)
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val>,
+{
+    save_in_tier(env, StorageTier::Persistent, key, value);
+}
+
+/// Load a reconciliation report from persistent storage.
+pub fn load_reconciliation_report<K, V>(env: &Env, key: &K) -> Option<V>
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val> + TryFromVal<Env, Val>,
+{
+    env.storage().persistent().get(key)
+}
+
+/// Save an integrity checksum record in persistent storage with a TTL bump.
+pub fn save_integrity_checksum<K, V>(env: &Env, key: K, value: &V)
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val>,
+{
+    save_in_tier(env, StorageTier::Persistent, key, value);
+}
+
+/// Load an integrity checksum record from persistent storage.
+pub fn load_integrity_checksum<K, V>(env: &Env, key: &K) -> Option<V>
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val> + TryFromVal<Env, Val>,
+{
+    env.storage().persistent().get(key)
+}
+
+/// Save an integrity snapshot in persistent storage with a TTL bump.
+pub fn save_integrity_snapshot<K, V>(env: &Env, key: K, value: &V)
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val>,
+{
+    save_in_tier(env, StorageTier::Persistent, key, value);
+}
+
+/// Load an integrity snapshot from persistent storage.
+pub fn load_integrity_snapshot<K, V>(env: &Env, key: &K) -> Option<V>
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val> + TryFromVal<Env, Val>,
+{
+    env.storage().persistent().get(key)
+}
+
+/// Save webhook delivery retry state in persistent storage with a TTL bump.
+pub fn save_webhook_retry_state<K, V>(env: &Env, key: K, value: &V)
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val>,
+{
+    save_in_tier(env, StorageTier::Persistent, key, value);
+}
+
+/// Load webhook delivery retry state from persistent storage.
+pub fn load_webhook_retry_state<K, V>(env: &Env, key: &K) -> Option<V>
+where
+    K: IntoVal<Env, Val> + Clone,
+    V: IntoVal<Env, Val> + TryFromVal<Env, Val>,
+{
+    env.storage().persistent().get(key)
+}
+
+/// Remove webhook delivery retry state once a delivery succeeds or is dropped.
+pub fn remove_webhook_retry_state<K>(env: &Env, key: &K)
+where
+    K: IntoVal<Env, Val> + Clone,
+{
+    env.storage().persistent().remove(key);
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
