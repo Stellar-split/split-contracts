@@ -557,6 +557,190 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1332: Access control key helpers
+// ---------------------------------------------------------------------------
+
+/// Role assignment map — instance storage.
+#[inline]
+pub fn role_assignments_key() -> StorageKey {
+    StorageKey::RoleAssignments
+}
+
+/// Per-address role assignment — persistent storage.
+#[inline]
+pub fn role_key(address: Address) -> AddressKey {
+    AddressKey::Role(address)
+}
+
+/// Per-(address, permission) grant — persistent storage.
+#[inline]
+pub fn permission_grant_key(address: Address, permission: Symbol) -> CompoundKey {
+    CompoundKey::PermissionGrant(address, permission)
+}
+
+/// Access-control audit log — instance storage.
+#[inline]
+pub fn access_audit_log_key() -> StorageKey {
+    StorageKey::AccessAuditLog
+}
+
+/// Access-control audit sequence counter — instance storage.
+#[inline]
+pub fn access_audit_seq_key() -> StorageKey {
+    StorageKey::AccessAuditSeq
+}
+
+/// Global access-control enforcement switch — instance storage.
+#[inline]
+pub fn access_control_enabled_key() -> StorageKey {
+    StorageKey::AccessControlEnabled
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1334: Rate limiting key helpers
+// ---------------------------------------------------------------------------
+
+/// Rate-limit rule table — instance storage.
+#[inline]
+pub fn rate_limit_rules_key() -> StorageKey {
+    StorageKey::RateLimitRules
+}
+
+/// Global rate-limit configuration — instance storage.
+#[inline]
+pub fn rate_limit_config_key() -> StorageKey {
+    StorageKey::RateLimitConfig
+}
+
+/// Aggregate rate-limit analytics — instance storage.
+#[inline]
+pub fn rate_limit_analytics_key() -> StorageKey {
+    StorageKey::RateLimitAnalytics
+}
+
+/// Operational rate-limit overrides / throttling state — instance storage.
+#[inline]
+pub fn rate_limit_ops_state_key() -> StorageKey {
+    StorageKey::RateLimitOpsState
+}
+
+/// Rate-limit exception list — instance storage.
+#[inline]
+pub fn rate_limit_exceptions_key() -> StorageKey {
+    StorageKey::RateLimitExceptions
+}
+
+/// Per-address rate-limit tracking state — persistent storage.
+#[inline]
+pub fn rate_limit_state_key(address: Address) -> AddressKey {
+    AddressKey::RateLimitState(address)
+}
+
+/// Per-address rate-limit analytics — persistent storage.
+#[inline]
+pub fn rate_limit_analytics_for_key(address: Address) -> AddressKey {
+    AddressKey::RateLimitAnalytics(address)
+}
+
+/// Per-address rate-limit exception — persistent storage.
+#[inline]
+pub fn rate_limit_exception_key(address: Address) -> AddressKey {
+    AddressKey::RateLimitException(address)
+}
+
+/// Per-(address, operation) rate-limit bucket — persistent storage.
+#[inline]
+pub fn rate_limit_bucket_key(address: Address, operation: Symbol) -> CompoundKey {
+    CompoundKey::RateLimitBucket(address, operation)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1335: State validation key helpers
+// ---------------------------------------------------------------------------
+
+/// State-validation failure log — instance storage.
+#[inline]
+pub fn state_validation_log_key() -> StorageKey {
+    StorageKey::StateValidationLog
+}
+
+/// State recovery checkpoint — instance storage.
+#[inline]
+pub fn state_recovery_state_key() -> StorageKey {
+    StorageKey::StateRecoveryState
+}
+
+/// State-validation log sequence counter — instance storage.
+#[inline]
+pub fn state_validation_seq_key() -> StorageKey {
+    StorageKey::StateValidationSeq
+}
+
+/// Per-invoice state-validation snapshot — persistent storage.
+#[inline]
+pub fn state_snapshot_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::StateSnapshot(invoice_id)
+}
+
+/// Per-invoice recovery marker — persistent storage.
+#[inline]
+pub fn recovery_marker_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::RecoveryMarker(invoice_id)
+}
+
+/// Per-address state-validation log — persistent storage.
+#[inline]
+pub fn state_validation_log_for_key(address: Address) -> AddressKey {
+    AddressKey::StateValidationLog(address)
+}
+
+/// Per-(invoice, invariant) validation result — persistent storage.
+#[inline]
+pub fn invariant_result_key(invoice_id: u64, invariant: Symbol) -> CompoundKey {
+    CompoundKey::InvariantResult(invoice_id, invariant)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1336: Transaction validation key helpers
+// ---------------------------------------------------------------------------
+
+/// Transaction validation configuration — instance storage.
+#[inline]
+pub fn tx_validation_config_key() -> StorageKey {
+    StorageKey::TxValidationConfig
+}
+
+/// Transaction validation log — instance storage.
+#[inline]
+pub fn tx_validation_log_key() -> StorageKey {
+    StorageKey::TxValidationLog
+}
+
+/// Transaction validation log sequence counter — instance storage.
+#[inline]
+pub fn tx_validation_seq_key() -> StorageKey {
+    StorageKey::TxValidationSeq
+}
+
+/// Per-invoice transaction validation record — persistent storage.
+#[inline]
+pub fn tx_validation_record_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::TxValidationRecord(invoice_id)
+}
+
+/// Per-address transaction validation log — persistent storage.
+#[inline]
+pub fn tx_validation_log_for_key(address: Address) -> AddressKey {
+    AddressKey::TxValidationLog(address)
+}
+
+/// Per-(invoice, operation) transaction validation result — persistent storage.
+#[inline]
+pub fn tx_validation_result_key(invoice_id: u64, operation: Symbol) -> CompoundKey {
+    CompoundKey::TxValidationResult(invoice_id, operation)
+}
+
+// ---------------------------------------------------------------------------
 // Tests — key uniqueness
 // ---------------------------------------------------------------------------
 

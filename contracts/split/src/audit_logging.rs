@@ -107,6 +107,20 @@ pub struct AuditStats {
     pub counts_by_kind: Map<u32, u64>,
 }
 
+/// Outcome of an access-control decision recorded in the audit log.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessDecision {
+    /// The actor was granted a role.
+    RoleGranted = 0,
+    /// A role was revoked from the actor.
+    RoleRevoked = 1,
+    /// The actor was permitted to perform the requested operation.
+    Allowed = 2,
+    /// The actor was denied the requested operation.
+    Denied = 3,
+}
+
 // ---------------------------------------------------------------------------
 // Storage keys
 // ---------------------------------------------------------------------------
@@ -563,5 +577,27 @@ fn emit_reader_removed(env: &Env, admin: &Address, reader: &Address) {
     env.events().publish(
         (symbol_short!("al"), symbol_short!("rdr_del")),
         (admin.clone(), reader.clone()),
+    );
+}
+
+fn emit_access_decision(
+    env: &Env,
+    seq: u64,
+    actor: &Address,
+    target: &Address,
+    role: &Symbol,
+    permission: &Symbol,
+    decision: AccessDecision,
+) {
+    env.events().publish(
+        (symbol_short!("al"), symbol_short!("ac_dec")),
+        (
+            seq,
+            actor.clone(),
+            target.clone(),
+            role.clone(),
+            permission.clone(),
+            decision as u32,
+        ),
     );
 }
