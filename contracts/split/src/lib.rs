@@ -81,6 +81,9 @@ mod constants;
 mod error;
 mod payment_schedule_optimizer;
 mod payment_orchestration;
+// Issue #1326: Payment confirmation state management.
+pub mod payment_confirmation;
+pub mod payment_history;
 // Issue #1219: Event filtering and query capabilities for invoice events.
 mod invoice_event_filtering;
 // Issue #1220: Comprehensive contract state validation.
@@ -121,6 +124,8 @@ pub mod compression;
 mod zk_commitment_verifier;
 pub mod aggregation;
 pub mod template_library;
+// Issue #1328: Payment-specific analytics dashboard.
+pub mod payment_analytics;
 
 #[cfg(test)]
 mod test;
