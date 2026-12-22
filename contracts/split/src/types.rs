@@ -2505,331 +2505,77 @@ pub struct ReversibleOp {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #1330: Payment fee management
+// Issue #1320: Invoice notification types
 // ---------------------------------------------------------------------------
 
-/// Maximum number of fee history entries retained per invoice.
-pub const MAX_FEE_HISTORY_ENTRIES: u32 = 64;
-
-/// Maximum number of fee tiers a single fee configuration may hold.
-pub const MAX_FEE_TIERS: u32 = 16;
-
-/// Issue #1330: A single fee tier used by the fee calculator.
-///
-/// Tiers are evaluated in ascending `threshold` order; the first tier whose
-/// `threshold` is not exceeded by the gross amount supplies the rate.
+/// Issue #1320: Invoice lifecycle events that can trigger a notification.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
-pub struct FeeConfigTier {
-    /// Inclusive upper bound of the gross amount this tier applies to.
-    pub threshold: i128,
-    /// Fee rate in basis points (10 000 = 100%).
-    pub bps: u32,
-}
-
-/// Issue #1330: Fee configuration for an invoice or the protocol default.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct FeeConfig {
-    /// Flat fee in token units applied before the percentage fee.
-    pub flat_fee: i128,
-    /// Default fee rate in basis points, used when no tier matches.
-    pub base_bps: u32,
-    /// Optional volume tiers; empty means `base_bps` always applies.
-    pub tiers: Vec<FeeConfigTier>,
-    /// Address that receives the collected fee.
-    pub recipient: Address,
-    /// Ledger timestamp of the last update.
-    pub updated_at: u64,
-    /// Monotonically increasing revision, bumped on every update.
-    pub version: u32,
-}
-
-/// Issue #1330: Kind of change recorded in the fee history.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub enum FeeChangeKind {
-    Created,
-    Updated,
-    TierAdded,
-    TierRemoved,
-    Waived,
-    Collected,
-}
-
-/// Issue #1330: One immutable entry in the fee history log.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct FeeHistoryEntry {
-    pub invoice_id: u64,
-    pub kind: FeeChangeKind,
-    /// Fee configuration version in effect after this change.
-    pub version: u32,
-    /// Fee rate in basis points at the time of the change.
-    pub bps: u32,
-    /// Flat fee in effect at the time of the change.
-    pub flat_fee: i128,
-    /// Gross amount the fee was computed on (0 for configuration changes).
-    pub gross: i128,
-    /// Fee amount actually charged (0 for configuration changes).
-    pub fee_amount: i128,
-    pub actor: Address,
-    pub timestamp: u64,
-    pub ledger: u32,
-}
-
-/// Issue #1330: Result of a fee calculation.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct FeeCalculation {
-    pub gross: i128,
-    pub flat_fee: i128,
-    pub percentage_fee: i128,
-    pub total_fee: i128,
-    pub net: i128,
-    /// Effective rate in basis points (total_fee * 10 000 / gross).
-    pub effective_bps: u32,
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1331: Payment reconciliation
-// ---------------------------------------------------------------------------
-
-/// Maximum number of mismatches reported in a single reconciliation report.
-pub const MAX_RECONCILIATION_MISMATCHES: u32 = 32;
-
-/// Issue #1331: Category of a reconciliation mismatch.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub enum MismatchCategory {
-    /// Recorded funded total differs from the sum of payment records.
-    FundedTotalMismatch,
-    /// A payment record is missing from the ledger view.
-    MissingPayment,
-    /// A payment exists in the ledger but not in the invoice record.
-    UnexpectedPayment,
-    /// A payment amount is negative or otherwise invalid.
-    InvalidAmount,
-    /// The invoice status is inconsistent with its funded total.
-    StatusMismatch,
-    /// A duplicate payment fingerprint was detected.
-    DuplicatePayment,
-    /// The fee recorded for the invoice does not match the recomputed fee.
-    FeeMismatch,
-}
-
-/// Issue #1331: A single detected mismatch.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct ReconciliationMismatch {
-    pub invoice_id: u64,
-    pub category: MismatchCategory,
-    /// Value recorded on the invoice.
-    pub expected: i128,
-    /// Value observed in the ledger / recomputation.
-    pub actual: i128,
-    /// Whether an auto-correction was applied for this mismatch.
-    pub corrected: bool,
-    pub detected_at_ledger: u32,
-}
-
-/// Issue #1331: Result of reconciling one invoice.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct ReconciliationReport {
-    pub invoice_id: u64,
-    pub balanced: bool,
-    pub expected_funded: i128,
-    pub actual_funded: i128,
-    pub payment_count: u32,
-    /// Bounded list of mismatches found (at most `MAX_RECONCILIATION_MISMATCHES`).
-    pub mismatches: Vec<ReconciliationMismatch>,
-    /// Number of mismatches that were auto-corrected.
-    pub corrections_applied: u32,
-    pub reconciled_at: u64,
-    pub ledger: u32,
-}
-
-/// Issue #1331: Aggregate reconciliation statistics.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct ReconciliationStats {
-    pub invoices_checked: u64,
-    pub invoices_balanced: u64,
-    pub invoices_with_mismatches: u64,
-    pub total_mismatches: u64,
-    pub total_corrections: u64,
-    pub last_run_ledger: u32,
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1337: Data integrity
-// ---------------------------------------------------------------------------
-
-/// Issue #1337: Kind of record covered by an integrity checksum.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub enum IntegrityRecordKind {
-    Invoice,
-    Payment,
-    FeeConfig,
-    Webhook,
-}
-
-/// Issue #1337: A stored checksum for one record.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct IntegrityChecksum {
-    pub kind: IntegrityRecordKind,
-    pub record_id: u64,
-    /// SHA-256 digest over the canonical encoding of the record.
-    pub checksum: BytesN<32>,
-    /// Monotonically increasing revision of the record this checksum covers.
-    pub revision: u32,
-    pub computed_at: u64,
-    pub ledger: u32,
-}
-
-/// Issue #1337: Result of verifying a record against its stored checksum.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct IntegrityVerification {
-    pub kind: IntegrityRecordKind,
-    pub record_id: u64,
-    pub valid: bool,
-    /// Checksum stored on-chain.
-    pub expected: BytesN<32>,
-    /// Checksum recomputed from the current record.
-    pub actual: BytesN<32>,
-    pub verified_at: u64,
-    pub ledger: u32,
-}
-
-/// Issue #1337: A recovery snapshot captured before a mutating operation.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct IntegritySnapshot {
-    pub kind: IntegrityRecordKind,
-    pub record_id: u64,
-    /// Serialized record bytes captured at snapshot time.
-    pub payload: Bytes,
-    /// Checksum of `payload`.
-    pub checksum: BytesN<32>,
-    pub revision: u32,
-    pub captured_at: u64,
-    pub ledger: u32,
-    /// Whether this snapshot has already been used to restore the record.
-    pub restored: bool,
-}
-
-/// Issue #1337: One entry in the integrity audit log.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct IntegrityAuditEntry {
-    /// Action performed: checksum, verify, recover, tamper.
-    pub action: Symbol,
-    pub kind: IntegrityRecordKind,
-    pub record_id: u64,
-    pub actor: Address,
-    pub valid: bool,
-    pub timestamp: u64,
-    pub ledger: u32,
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1329: Payment webhooks
-// ---------------------------------------------------------------------------
-
-/// Maximum number of webhooks a single creator may register.
-pub const MAX_WEBHOOKS_PER_CREATOR: u32 = 16;
-
-/// Maximum number of delivery attempts before a webhook event is abandoned.
-pub const MAX_WEBHOOK_ATTEMPTS: u32 = 5;
-
-/// Issue #1329: Payment events that can be delivered to webhooks.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub enum WebhookEventKind {
+pub enum InvoiceNotificationEventKind {
+    /// The invoice was created.
+    InvoiceCreated,
+    /// A payment was applied to the invoice.
     PaymentReceived,
+    /// The invoice reached its funding target.
+    InvoiceFunded,
+    /// Funds were released to recipients.
     InvoiceReleased,
+    /// The invoice was refunded.
     InvoiceRefunded,
+    /// The invoice was cancelled.
     InvoiceCancelled,
+    /// The invoice passed its deadline without being funded.
     InvoiceExpired,
-    FeeCollected,
+    /// A dispute was raised against the invoice.
+    DisputeRaised,
 }
 
-/// Issue #1329: A registered webhook endpoint.
+/// Issue #1320: A reusable notification template keyed by event kind.
+///
+/// `subject` and `body` are format strings; the `{invoice_id}`, `{amount}`
+/// and `{status}` placeholders are substituted at dispatch time.
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct WebhookRegistration {
+pub struct NotificationTemplate {
     pub id: u64,
-    pub creator: Address,
-    /// Opaque endpoint identifier (e.g. a URL hash); the contract never
-    /// stores or fetches the URL itself.
-    pub endpoint: Bytes,
-    /// SHA-256 of the shared signing secret; the secret itself is never stored.
-    pub secret_hash: BytesN<32>,
-    /// Event kinds this webhook subscribes to; empty means all events.
-    pub events: Vec<WebhookEventKind>,
+    pub event_kind: InvoiceNotificationEventKind,
+    pub subject: String,
+    pub body: String,
     pub active: bool,
     pub created_at: u64,
-    pub ledger: u32,
 }
 
-/// Issue #1329: Signature metadata attached to a webhook delivery.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct WebhookSignature {
-    /// HMAC-SHA256 digest over (event_id || payload || timestamp).
-    pub signature: BytesN<32>,
-    /// Ledger timestamp included in the signed payload to bound replay.
-    pub timestamp: u64,
-    /// Monotonically increasing sequence number per webhook.
-    pub sequence: u64,
-    /// Key version used to produce the signature.
-    pub key_version: u32,
-}
-
-/// Issue #1329: Delivery state of a single webhook event.
+/// Issue #1320: Delivery state of a dispatched notification.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
-pub enum WebhookDeliveryStatus {
+pub enum DeliveryStatus {
+    /// Queued but not yet dispatched.
     Pending,
+    /// Handed off to the notification channel.
+    Sent,
+    /// Confirmed delivered to the recipient.
     Delivered,
+    /// Delivery failed after all retries.
     Failed,
-    Abandoned,
 }
 
-/// Issue #1329: A queued or completed webhook delivery.
+/// Issue #1320: On-chain record of one notification dispatched for an
+/// invoice event, including its delivery tracking state.
 #[contracttype]
 #[derive(Clone, Debug)]
-pub struct WebhookDelivery {
-    pub event_id: u64,
-    pub webhook_id: u64,
-    pub kind: WebhookEventKind,
+pub struct InvoiceNotificationRecord {
+    pub id: u64,
     pub invoice_id: u64,
-    /// Canonical payload digest delivered to the endpoint.
-    pub payload_hash: BytesN<32>,
-    pub signature: WebhookSignature,
-    pub status: WebhookDeliveryStatus,
-    /// Number of delivery attempts made so far.
+    pub event_kind: InvoiceNotificationEventKind,
+    pub recipient: Address,
+    /// Template used to render this notification, if any.
+    pub template_id: Option<u64>,
+    pub subject: String,
+    pub body: String,
+    pub status: DeliveryStatus,
     pub attempts: u32,
-    /// Ledger at which the next retry becomes eligible.
-    pub next_retry_ledger: u32,
     pub created_at: u64,
-    pub last_attempt_at: u64,
-}
-
-/// Issue #1329: Aggregate webhook delivery statistics.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct WebhookStats {
-    pub registered: u64,
-    pub events_emitted: u64,
-    pub deliveries_succeeded: u64,
-    pub deliveries_failed: u64,
-    pub deliveries_abandoned: u64,
-    pub retries_performed: u64,
+    pub delivered_at: Option<u64>,
 }
 
 #[cfg(test)]

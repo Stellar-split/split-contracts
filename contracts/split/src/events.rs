@@ -2702,178 +2702,66 @@ pub fn cache_invalidated(env: &Env, key: &Symbol) {}
 pub fn cache_warmed(env: &Env, count: u32) {}
 
 // ---------------------------------------------------------------------------
-// Issue #1329: Payment webhook events
+// Issue #1293: Governance and voting events
 // ---------------------------------------------------------------------------
 
-/// Issue #1329: Emitted when a webhook endpoint is registered for an invoice.
-/// Topics: (split, wh_reg, invoice_id)
-/// Data: (webhook_id, event_seq)
-pub fn webhook_registered(env: &Env, invoice_id: u64, webhook_id: u64) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("wh_reg"), invoice_id),
-        (webhook_id, event_seq),
-    );
-}
-
-/// Issue #1329: Emitted when a webhook delivery is scheduled for an attempt.
-/// Topics: (split, wh_sched, invoice_id)
-/// Data: (webhook_id, attempt, event_seq)
-pub fn webhook_delivery_scheduled(
+/// Issue #1293: Emitted when a governance proposal is created.
+/// Topics: (split, prop_crt, proposal_id)
+/// Data: (proposer, title, voting_ends_at, event_seq)
+pub fn proposal_created(
     env: &Env,
-    invoice_id: u64,
-    webhook_id: u64,
-    attempt: u32,
+    proposal_id: u64,
+    proposer: &Address,
+    title: &String,
+    voting_ends_at: u64,
 ) {
-    let event_seq = next_seq(env, invoice_id);
+    let event_seq = next_seq(env, proposal_id);
     env.events().publish(
-        (symbol_short!("split"), symbol_short!("wh_sched"), invoice_id),
-        (webhook_id, attempt, event_seq),
+        (symbol_short!("split"), symbol_short!("prop_crt"), proposal_id),
+        (proposer.clone(), title.clone(), voting_ends_at, event_seq),
     );
 }
 
-/// Issue #1329: Emitted after a webhook delivery attempt completes.
-/// Topics: (split, wh_att, invoice_id)
-/// Data: (webhook_id, attempt, success, event_seq)
-pub fn webhook_delivery_attempted(
+/// Issue #1293: Emitted when a vote is cast on a governance proposal.
+/// Topics: (split, vote_cast, proposal_id)
+/// Data: (voter, support, weight, event_seq)
+pub fn vote_cast(
     env: &Env,
-    invoice_id: u64,
-    webhook_id: u64,
-    attempt: u32,
-    success: bool,
+    proposal_id: u64,
+    voter: &Address,
+    support: bool,
+    weight: i128,
 ) {
-    let event_seq = next_seq(env, invoice_id);
+    let event_seq = next_seq(env, proposal_id);
     env.events().publish(
-        (symbol_short!("split"), symbol_short!("wh_att"), invoice_id),
-        (webhook_id, attempt, success, event_seq),
+        (symbol_short!("split"), symbol_short!("vote_cast"), proposal_id),
+        (voter.clone(), support, weight, event_seq),
     );
 }
 
-/// Issue #1329: Emitted when a webhook delivery attempt fails and is queued
-/// for retry (or exhausted).
-/// Topics: (split, wh_fail, invoice_id)
-/// Data: (webhook_id, attempt, retryable, event_seq)
-pub fn webhook_delivery_failed(
+/// Issue #1293: Emitted when a governance proposal's status changes.
+/// Topics: (split, prop_sts, proposal_id)
+/// Data: (old_status, new_status, event_seq)
+pub fn proposal_status_changed(
     env: &Env,
-    invoice_id: u64,
-    webhook_id: u64,
-    attempt: u32,
-    retryable: bool,
+    proposal_id: u64,
+    old_status: &Symbol,
+    new_status: &Symbol,
 ) {
-    let event_seq = next_seq(env, invoice_id);
+    let event_seq = next_seq(env, proposal_id);
     env.events().publish(
-        (symbol_short!("split"), symbol_short!("wh_fail"), invoice_id),
-        (webhook_id, attempt, retryable, event_seq),
+        (symbol_short!("split"), symbol_short!("prop_sts"), proposal_id),
+        (old_status.clone(), new_status.clone(), event_seq),
     );
 }
 
-/// Issue #1329: Emitted when a webhook is automatically disabled after
-/// exhausting its retry budget.
-/// Topics: (split, wh_dis, invoice_id)
-/// Data: (webhook_id, total_attempts, event_seq)
-pub fn webhook_auto_disabled(
-    env: &Env,
-    invoice_id: u64,
-    webhook_id: u64,
-    total_attempts: u32,
-) {
-    let event_seq = next_seq(env, invoice_id);
+/// Issue #1293: Emitted when a governance proposal is executed.
+/// Topics: (split, prop_exec, proposal_id)
+/// Data: (executor, event_seq)
+pub fn proposal_executed(env: &Env, proposal_id: u64, executor: &Address) {
+    let event_seq = next_seq(env, proposal_id);
     env.events().publish(
-        (symbol_short!("split"), symbol_short!("wh_dis"), invoice_id),
-        (webhook_id, total_attempts, event_seq),
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1330: Payment fee management events
-// ---------------------------------------------------------------------------
-
-/// Issue #1330: Emitted when a fee configuration is created or updated.
-/// Topics: (split, fee_upd, invoice_id)
-/// Data: (fee_bps, version, event_seq)
-pub fn fee_updated(env: &Env, invoice_id: u64, fee_bps: u32, version: u32) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("fee_upd"), invoice_id),
-        (fee_bps, version, event_seq),
-    );
-}
-
-/// Issue #1330: Emitted when a fee history entry is recorded.
-/// Topics: (split, fee_hist, invoice_id)
-/// Data: (version, fee_bps, event_seq)
-pub fn fee_history_recorded(env: &Env, invoice_id: u64, version: u32, fee_bps: u32) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("fee_hist"), invoice_id),
-        (version, fee_bps, event_seq),
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1331: Payment reconciliation events
-// ---------------------------------------------------------------------------
-
-/// Issue #1331: Emitted when reconciliation detects a mismatch.
-/// Topics: (split, rec_mis, invoice_id)
-/// Data: (expected, actual, event_seq)
-pub fn reconciliation_mismatch_detected(
-    env: &Env,
-    invoice_id: u64,
-    expected: i128,
-    actual: i128,
-) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("rec_mis"), invoice_id),
-        (expected, actual, event_seq),
-    );
-}
-
-/// Issue #1331: Emitted when reconciliation applies an auto-correction.
-/// Topics: (split, rec_cor, invoice_id)
-/// Data: (delta, event_seq)
-pub fn reconciliation_corrected(env: &Env, invoice_id: u64, delta: i128) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("rec_cor"), invoice_id),
-        (delta, event_seq),
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1337: Data integrity events
-// ---------------------------------------------------------------------------
-
-/// Issue #1337: Emitted when a data integrity verification completes.
-/// Topics: (split, int_ver, invoice_id)
-/// Data: (valid, event_seq)
-pub fn integrity_verified(env: &Env, invoice_id: u64, valid: bool) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("int_ver"), invoice_id),
-        (valid, event_seq),
-    );
-}
-
-/// Issue #1337: Emitted when a data integrity recovery is performed.
-/// Topics: (split, int_rec, invoice_id)
-/// Data: (recovered, event_seq)
-pub fn integrity_recovered(env: &Env, invoice_id: u64, recovered: bool) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("int_rec"), invoice_id),
-        (recovered, event_seq),
-    );
-}
-
-/// Issue #1337: Emitted when an integrity audit entry is recorded.
-/// Topics: (split, int_aud, invoice_id)
-/// Data: (passed, event_seq)
-pub fn integrity_audited(env: &Env, invoice_id: u64, passed: bool) {
-    let event_seq = next_seq(env, invoice_id);
-    env.events().publish(
-        (symbol_short!("split"), symbol_short!("int_aud"), invoice_id),
-        (passed, event_seq),
+        (symbol_short!("split"), symbol_short!("prop_exec"), proposal_id),
+        (executor.clone(), event_seq),
     );
 }

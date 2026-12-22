@@ -46,6 +46,32 @@ pub const CHANNEL_ALL: u32 =
 pub const OFF_CHAIN_CHANNELS: u32 = CHANNEL_WEBHOOK | CHANNEL_EMAIL | CHANNEL_SMS;
 
 // ---------------------------------------------------------------------------
+// Invoice event types (issue #1320)
+// ---------------------------------------------------------------------------
+
+/// Invoice lifecycle event types that can trigger notifications.
+pub const EVENT_INVOICE_CREATED: u32 = 1 << 0;
+pub const EVENT_INVOICE_PAID: u32 = 1 << 1;
+pub const EVENT_INVOICE_RELEASED: u32 = 1 << 2;
+pub const EVENT_INVOICE_REFUNDED: u32 = 1 << 3;
+pub const EVENT_INVOICE_CANCELLED: u32 = 1 << 4;
+
+/// Bitmask of all supported invoice event types.
+pub const EVENT_ALL: u32 = EVENT_INVOICE_CREATED
+    | EVENT_INVOICE_PAID
+    | EVENT_INVOICE_RELEASED
+    | EVENT_INVOICE_REFUNDED
+    | EVENT_INVOICE_CANCELLED;
+
+/// Maximum number of registered invoice notification templates.
+pub const MAX_TEMPLATES: u32 = 30;
+/// Maximum rendered notification message length in bytes.
+pub const MAX_MESSAGE_LEN: u32 = 512;
+/// Maximum number of recent invoice event notifications retained per invoice.
+const MAX_TRACKED_EVENTS: u32 = 50;
+=======
+
+// ---------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------
 
@@ -170,6 +196,44 @@ pub struct NotificationStats {
     pub total_pending: u64,
 }
 
+/// A registered invoice notification template keyed by event type.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationTemplate {
+    pub id: u64,
+    pub event_type: u32,
+    /// Template body supporting `{invoice_id}`, `{payer}`, `{amount}`,
+    /// `{token}`, and `{event}` placeholders.
+    pub template: String,
+    pub enabled: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Persisted record of a dispatched invoice event notification.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvoiceEventNotification {
+    pub id: u64,
+    pub event_type: u32,
+    pub invoice_id: u64,
+    pub payer: Option<Address>,
+    pub amount: i128,
+    pub token: Option<Address>,
+    /// Bitmask of channels targeted by this notification.
+    pub channels: u32,
+    /// Bitmask of channels confirmed delivered.
+    pub delivered_channels: u32,
+    /// Bitmask of channels confirmed failed.
+    pub failed_channels: u32,
+    /// Rendered message produced from the template registry.
+    pub message: String,
+    pub status: NotificationStatus,
+    pub created_ledger: u32,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum NotificationKey {
@@ -193,6 +257,22 @@ enum NotificationKey {
     Dedup(u64, u64, Address, u64),
     /// Per-config delivery statistics (persistent).
     ConfigStats(u64),
+    /// Next template id (instance).
+    NextTemplateId,
+    /// Next invoice event notification id (instance).
+    NextEventNotificationId,
+    /// All registered template ids (instance).
+    TemplateIds,
+    /// Template record by id (persistent).
+    Template(u64),
+    /// Invoice event notification record by id (persistent).
+    EventRecord(u64),
+    /// Recent invoice event notification ids for an invoice (persistent).
+    InvoiceEventNotifications(u64),
+    /// Deduplication marker for `(event_type, invoice_id, nonce)` (persistent).
+    EventDedup(u32, u64, u64),
+    /// Aggregate delivery statistics for invoice event notifications (persistent).
+    EventStats,
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +367,194 @@ fn save_stats(env: &Env, config_id: u64, stats: &NotificationStats) {
     env.storage()
         .persistent()
         .set(&NotificationKey::ConfigStats(config_id), stats);
+}
+
+fn next_template_id(env: &Env) -> u64 {
+    let id: u64 = env
+        .storage()
+        .instance()
+        .get(&NotificationKey::NextTemplateId)
+        .unwrap_or(1);
+    env.storage()
+        .instance()
+        .set(&NotificationKey::NextTemplateId, &(id + 1));
+    id
+}
+
+fn next_event_notification_id(env: &Env) -> u64 {
+    let id: u64 = env
+        .storage()
+        .instance()
+        .get(&NotificationKey::NextEventNotificationId)
+        .unwrap_or(1);
+    env.storage()
+        .instance()
+        .set(&NotificationKey::NextEventNotificationId, &(id + 1));
+    id
+}
+
+fn template_ids(env: &Env) -> Vec<u64> {
+    env.storage()
+        .instance()
+        .get(&NotificationKey::TemplateIds)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn load_template(env: &Env, template_id: u64) -> NotificationTemplate {
+    env.storage()
+        .persistent()
+        .get(&NotificationKey::Template(template_id))
+        .expect("notification template not found")
+}
+
+fn save_template(env: &Env, template: &NotificationTemplate) {
+    env.storage()
+        .persistent()
+        .set(&NotificationKey::Template(template.id), template);
+}
+
+fn load_event_record(env: &Env, notification_id: u64) -> InvoiceEventNotification {
+    env.storage()
+        .persistent()
+        .get(&NotificationKey::EventRecord(notification_id))
+        .expect("invoice event notification not found")
+}
+
+fn save_event_record(env: &Env, record: &InvoiceEventNotification) {
+    env.storage()
+        .persistent()
+        .set(&NotificationKey::EventRecord(record.id), record);
+}
+
+fn load_event_stats(env: &Env) -> NotificationStats {
+    env.storage()
+        .persistent()
+        .get(&NotificationKey::EventStats)
+        .unwrap_or_default()
+}
+
+fn save_event_stats(env: &Env, stats: &NotificationStats) {
+    env.storage()
+        .persistent()
+        .set(&NotificationKey::EventStats, stats);
+}
+
+fn event_type_name(event_type: u32) -> &'static str {
+    match event_type {
+        EVENT_INVOICE_CREATED => "created",
+        EVENT_INVOICE_PAID => "paid",
+        EVENT_INVOICE_RELEASED => "released",
+        EVENT_INVOICE_REFUNDED => "refunded",
+        EVENT_INVOICE_CANCELLED => "cancelled",
+        _ => "unknown",
+    }
+}
+
+fn default_template(event_type: u32) -> &'static str {
+    match event_type {
+        EVENT_INVOICE_CREATED => "Invoice {invoice_id} created for {amount}",
+        EVENT_INVOICE_PAID => "Invoice {invoice_id} paid by {payer} amount {amount}",
+        EVENT_INVOICE_RELEASED => "Invoice {invoice_id} funds released amount {amount}",
+        EVENT_INVOICE_REFUNDED => "Invoice {invoice_id} refunded amount {amount}",
+        EVENT_INVOICE_CANCELLED => "Invoice {invoice_id} cancelled",
+        _ => "Invoice {invoice_id} event {event}",
+    }
+}
+
+fn append_bounded_event_id(env: &Env, invoice_id: u64, id: u64) {
+    let key = NotificationKey::InvoiceEventNotifications(invoice_id);
+    let mut ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    if ids.len() >= MAX_TRACKED_EVENTS {
+        ids.remove(0);
+    }
+    ids.push_back(id);
+    env.storage().persistent().set(&key, &ids);
+}
+
+/// Substitute template placeholders with concrete values.
+///
+/// Supported placeholders: `{invoice_id}`, `{payer}`, `{amount}`, `{token}`,
+/// and `{event}`. Unknown placeholders are left untouched.
+pub fn render_template(
+    env: &Env,
+    template: &String,
+    event_type: u32,
+    invoice_id: u64,
+    payer: Option<&Address>,
+    amount: i128,
+    token: Option<&Address>,
+) -> String {
+    let mut out = String::from_str(env, "");
+    let bytes = template.to_bytes();
+    let mut i: u32 = 0;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes.get(i).unwrap();
+        if b == b'{' {
+            // Find closing brace.
+            let mut j = i + 1;
+            let mut found = false;
+            while j < len {
+                if bytes.get(j).unwrap() == b'}' {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found {
+                let key_bytes = bytes.slice(i + 1..j);
+                let key = String::from_bytes(env, &key_bytes);
+                let replacement: Option<String> = if key == String::from_str(env, "invoice_id") {
+                    Some(String::from_str(env, &invoice_id.to_string()))
+                } else if key == String::from_str(env, "amount") {
+                    Some(String::from_str(env, &amount.to_string()))
+                } else if key == String::from_str(env, "event") {
+                    Some(String::from_str(env, event_type_name(event_type)))
+                } else if key == String::from_str(env, "payer") {
+                    match payer {
+                        Some(p) => Some(String::from_str(env, &p.to_string())),
+                        None => Some(String::from_str(env, "")),
+                    }
+                } else if key == String::from_str(env, "token") {
+                    match token {
+                        Some(t) => Some(String::from_str(env, &t.to_string())),
+                        None => Some(String::from_str(env, "")),
+                    }
+                } else {
+                    None
+                };
+                if let Some(rep) = replacement {
+                    out = out.concat(&rep);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let mut single = [0u8; 1];
+        single[0] = b;
+        out = out.concat(&String::from_bytes(env, &single));
+        i += 1;
+    }
+    out
+}
+
+fn resolve_template(env: &Env, event_type: u32) -> String {
+    for id in template_ids(env).iter() {
+        if let Some(t) = env
+            .storage()
+            .persistent()
+            .get::<_, NotificationTemplate>(&NotificationKey::Template(id))
+        {
+            if t.enabled && t.event_type == event_type {
+                return t.template;
+            }
+        }
+    }
+    String::from_str(env, default_template(event_type))
 }
 
 fn compute_status(channels: u32, delivered: u32, failed: u32) -> NotificationStatus {
@@ -791,6 +1059,252 @@ pub fn is_dispatched(
         .has(&NotificationKey::Dedup(config_id, invoice_id, payer.clone(), payment_nonce))
 }
 
+// ---------------------------------------------------------------------------
+// Invoice event notifications (issue #1320)
+// ---------------------------------------------------------------------------
+
+/// Register a notification template for an invoice event type.
+pub fn register_template(
+    env: &Env,
+    event_type: u32,
+    template: String,
+    enabled: bool,
+) -> u64 {
+    assert!(
+        event_type.count_ones() == 1 && (event_type & EVENT_ALL) != 0,
+        "invalid event type"
+    );
+    assert!(
+        template.len() <= MAX_TEMPLATE_LEN,
+        "template too long"
+    );
+
+    let mut ids = template_ids(env);
+    assert!(ids.len() < MAX_TEMPLATES, "max notification templates reached");
+
+    let now = env.ledger().timestamp();
+    let id = next_template_id(env);
+    let tpl = NotificationTemplate {
+        id,
+        event_type,
+        template,
+        enabled,
+        created_at: now,
+        updated_at: now,
+    };
+    save_template(env, &tpl);
+    ids.push_back(id);
+    env.storage().instance().set(&NotificationKey::TemplateIds, &ids);
+
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("tpl_reg"), id),
+        event_type,
+    );
+    id
+}
+
+/// Update an existing template's body and enabled flag.
+pub fn update_template(env: &Env, template_id: u64, template: String, enabled: bool) {
+    assert!(
+        template.len() <= MAX_TEMPLATE_LEN,
+        "template too long"
+    );
+    let mut tpl = load_template(env, template_id);
+    tpl.template = template;
+    tpl.enabled = enabled;
+    tpl.updated_at = env.ledger().timestamp();
+    save_template(env, &tpl);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("tpl_upd"), template_id),
+        enabled,
+    );
+}
+
+/// Return a template by id.
+pub fn get_template(env: &Env, template_id: u64) -> Option<NotificationTemplate> {
+    env.storage()
+        .persistent()
+        .get(&NotificationKey::Template(template_id))
+}
+
+/// Return all registered templates.
+pub fn list_templates(env: &Env) -> Vec<NotificationTemplate> {
+    let mut out = Vec::new(env);
+    for id in template_ids(env).iter() {
+        if let Some(t) = get_template(env, id) {
+            out.push_back(t);
+        }
+    }
+    out
+}
+
+/// Detect and dispatch an invoice lifecycle event notification.
+///
+/// `event_type` must be one of the `EVENT_INVOICE_*` constants. Deduplicates
+/// by `(event_type, invoice_id, nonce)` so repeated calls for the same event
+/// never produce duplicate notifications. Returns the number of notifications
+/// dispatched.
+pub fn dispatch_invoice_event(
+    env: &Env,
+    event_type: u32,
+    invoice_id: u64,
+    payer: Option<Address>,
+    amount: i128,
+    token: Option<Address>,
+    nonce: u64,
+) -> u32 {
+    assert!(
+        event_type.count_ones() == 1 && (event_type & EVENT_ALL) != 0,
+        "invalid event type"
+    );
+
+    let dedup_key = NotificationKey::EventDedup(event_type, invoice_id, nonce);
+    if env.storage().persistent().has(&dedup_key) {
+        return 0;
+    }
+    env.storage().persistent().set(&dedup_key, &true);
+
+    let template = resolve_template(env, event_type);
+    let message = render_template(
+        env,
+        &template,
+        event_type,
+        invoice_id,
+        payer.as_ref(),
+        amount,
+        token.as_ref(),
+    );
+    assert!(message.len() <= MAX_MESSAGE_LEN, "rendered message too long");
+
+    let channels = CHANNEL_ON_CHAIN_EVENT;
+    let notification_id = next_event_notification_id(env);
+    let now_ts = env.ledger().timestamp();
+    let now_ledger = env.ledger().sequence();
+
+    env.events().publish(
+        (
+            symbol_short!("inv_evt"),
+            notification_id,
+            event_type,
+            CHANNEL_ON_CHAIN_EVENT,
+        ),
+        (invoice_id, amount, message.clone()),
+    );
+
+    let record = InvoiceEventNotification {
+        id: notification_id,
+        event_type,
+        invoice_id,
+        payer,
+        amount,
+        token,
+        channels,
+        delivered_channels: CHANNEL_ON_CHAIN_EVENT,
+        failed_channels: 0,
+        message,
+        status: NotificationStatus::Delivered,
+        created_ledger: now_ledger,
+        created_at: now_ts,
+        updated_at: now_ts,
+    };
+    save_event_record(env, &record);
+    append_bounded_event_id(env, invoice_id, notification_id);
+
+    let mut stats = load_event_stats(env);
+    apply_status_delta(&mut stats, None, record.status);
+    save_event_stats(env, &stats);
+
+    1
+}
+
+/// Acknowledge a delivery outcome for an invoice event notification channel.
+pub fn ack_invoice_event_notification(
+    env: &Env,
+    notification_id: u64,
+    channel: u32,
+    success: bool,
+) -> NotificationStatus {
+    assert!(
+        channel.count_ones() == 1 && (channel & CHANNEL_ALL) != 0,
+        "invalid channel"
+    );
+    let mut record = load_event_record(env, notification_id);
+    assert!(
+        (record.channels & channel) != 0,
+        "channel not enabled for notification"
+    );
+    assert!(
+        ((record.delivered_channels | record.failed_channels) & channel) == 0,
+        "channel already acknowledged"
+    );
+
+    let old_status = record.status;
+    if success {
+        record.delivered_channels |= channel;
+    } else {
+        record.failed_channels |= channel;
+    }
+    record.status = compute_status(
+        record.channels,
+        record.delivered_channels,
+        record.failed_channels,
+    );
+    record.updated_at = env.ledger().timestamp();
+    save_event_record(env, &record);
+
+    let mut stats = load_event_stats(env);
+    apply_status_delta(&mut stats, Some(old_status), record.status);
+    save_event_stats(env, &stats);
+
+    record.status
+}
+
+/// Return an invoice event notification record by id.
+pub fn get_invoice_event_notification(
+    env: &Env,
+    notification_id: u64,
+) -> Option<InvoiceEventNotification> {
+    env.storage()
+        .persistent()
+        .get(&NotificationKey::EventRecord(notification_id))
+}
+
+/// Return recent invoice event notifications for an invoice (oldest first).
+pub fn list_invoice_event_notifications(
+    env: &Env,
+    invoice_id: u64,
+) -> Vec<InvoiceEventNotification> {
+    let ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&NotificationKey::InvoiceEventNotifications(invoice_id))
+        .unwrap_or_else(|| Vec::new(env));
+    let mut out = Vec::new(env);
+    for id in ids.iter() {
+        if let Some(r) = get_invoice_event_notification(env, id) {
+            out.push_back(r);
+        }
+    }
+    out
+}
+
+/// Return aggregate delivery statistics for invoice event notifications.
+pub fn get_invoice_event_stats(env: &Env) -> NotificationStats {
+    load_event_stats(env)
+}
+
+/// Return whether an invoice event notification has already been dispatched.
+pub fn is_invoice_event_dispatched(
+    env: &Env,
+    event_type: u32,
+    invoice_id: u64,
+    nonce: u64,
+) -> bool {
+    env.storage()
+        .persistent()
+        .has(&NotificationKey::EventDedup(event_type, invoice_id, nonce))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,6 +1646,252 @@ mod tests {
                 1
             );
             assert_eq!(list_notifications_by_config(&env, cfg_id).len(), 1);
+        });
+    }
+
+    #[test]
+    fn test_invoice_event_detection_and_dispatch() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+
+        env.as_contract(&contract_id, || {
+            let payer = Address::generate(&env);
+            let token = Address::generate(&env);
+
+            // Created event
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_CREATED,
+                    100,
+                    None,
+                    5_000,
+                    Some(token.clone()),
+                    1
+                ),
+                1
+            );
+            // Paid event
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_PAID,
+                    100,
+                    Some(payer.clone()),
+                    5_000,
+                    Some(token.clone()),
+                    2
+                ),
+                1
+            );
+            // Released event
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_RELEASED,
+                    100,
+                    None,
+                    5_000,
+                    Some(token.clone()),
+                    3
+                ),
+                1
+            );
+            // Refunded event
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_REFUNDED,
+                    100,
+                    Some(payer.clone()),
+                    5_000,
+                    Some(token.clone()),
+                    4
+                ),
+                1
+            );
+            // Cancelled event
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_CANCELLED,
+                    100,
+                    None,
+                    0,
+                    None,
+                    5
+                ),
+                1
+            );
+
+            let recs = list_invoice_event_notifications(&env, 100);
+            assert_eq!(recs.len(), 5);
+            assert_eq!(recs.get(0).unwrap().event_type, EVENT_INVOICE_CREATED);
+            assert_eq!(recs.get(1).unwrap().event_type, EVENT_INVOICE_PAID);
+            assert_eq!(recs.get(2).unwrap().event_type, EVENT_INVOICE_RELEASED);
+            assert_eq!(recs.get(3).unwrap().event_type, EVENT_INVOICE_REFUNDED);
+            assert_eq!(recs.get(4).unwrap().event_type, EVENT_INVOICE_CANCELLED);
+        });
+    }
+
+    #[test]
+    fn test_invoice_event_dispatch_is_timely_and_deduplicated() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+
+        env.as_contract(&contract_id, || {
+            let payer = Address::generate(&env);
+            let token = Address::generate(&env);
+
+            // First dispatch is immediate and recorded at the current ledger.
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_PAID,
+                    200,
+                    Some(payer.clone()),
+                    1_000,
+                    Some(token.clone()),
+                    7
+                ),
+                1
+            );
+            let rec = list_invoice_event_notifications(&env, 200).get(0).unwrap();
+            assert_eq!(rec.created_ledger, env.ledger().sequence());
+            assert_eq!(rec.created_at, env.ledger().timestamp());
+            assert_eq!(rec.status, NotificationStatus::Delivered);
+            assert!(is_invoice_event_dispatched(&env, EVENT_INVOICE_PAID, 200, 7));
+
+            // Duplicate dispatch is suppressed.
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_PAID,
+                    200,
+                    Some(payer.clone()),
+                    1_000,
+                    Some(token.clone()),
+                    7
+                ),
+                0
+            );
+            assert_eq!(list_invoice_event_notifications(&env, 200).len(), 1);
+        });
+    }
+
+    #[test]
+    fn test_template_registry_and_rendering() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+
+        env.as_contract(&contract_id, || {
+            let payer = Address::generate(&env);
+            let token = Address::generate(&env);
+
+            let tpl_id = register_template(
+                &env,
+                EVENT_INVOICE_PAID,
+                String::from_str(&env, "INV-{invoice_id} paid {amount} by {payer}"),
+                true,
+            );
+            assert_eq!(list_templates(&env).len(), 1);
+            assert_eq!(get_template(&env, tpl_id).unwrap().event_type, EVENT_INVOICE_PAID);
+
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_PAID,
+                    300,
+                    Some(payer.clone()),
+                    2_500,
+                    Some(token.clone()),
+                    1
+                ),
+                1
+            );
+            let rec = list_invoice_event_notifications(&env, 300).get(0).unwrap();
+            let expected = String::from_str(&env, "INV-300 paid 2500 by ")
+                .concat(&String::from_str(&env, &payer.to_string()));
+            assert_eq!(rec.message, expected);
+
+            // Updating the template affects subsequent renders.
+            update_template(
+                &env,
+                tpl_id,
+                String::from_str(&env, "Paid {amount} for {invoice_id}"),
+                true,
+            );
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_PAID,
+                    301,
+                    Some(payer.clone()),
+                    4_200,
+                    Some(token.clone()),
+                    2
+                ),
+                1
+            );
+            let rec2 = list_invoice_event_notifications(&env, 301).get(0).unwrap();
+            assert_eq!(
+                rec2.message,
+                String::from_str(&env, "Paid 4200 for 301")
+            );
+        });
+    }
+
+    #[test]
+    fn test_invoice_event_delivery_tracking_and_stats() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+
+        env.as_contract(&contract_id, || {
+            let payer = Address::generate(&env);
+            let token = Address::generate(&env);
+
+            assert_eq!(
+                dispatch_invoice_event(
+                    &env,
+                    EVENT_INVOICE_PAID,
+                    400,
+                    Some(payer.clone()),
+                    900,
+                    Some(token.clone()),
+                    1
+                ),
+                1
+            );
+            let rec = list_invoice_event_notifications(&env, 400).get(0).unwrap();
+            assert_eq!(rec.delivered_channels, CHANNEL_ON_CHAIN_EVENT);
+            assert_eq!(rec.failed_channels, 0);
+
+            let stats = get_invoice_event_stats(&env);
+            assert_eq!(stats.total_sent, 1);
+            assert_eq!(stats.total_delivered, 1);
+            assert_eq!(stats.total_failed, 0);
+
+            // Acknowledging the already-delivered channel is rejected.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ack_invoice_event_notification(&env, rec.id, CHANNEL_ON_CHAIN_EVENT, true)
+            }));
+            assert!(res.is_err());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid event type")]
+    fn test_invoice_event_invalid_type_panics() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+
+        env.as_contract(&contract_id, || {
+            dispatch_invoice_event(&env, 0, 1, None, 0, None, 1);
         });
     }
 

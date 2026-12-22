@@ -210,6 +210,8 @@ mod ml_prediction;
 mod business_hooks;
 // Issue #1289: Ecosystem protocol registry, standard compliance and version compatibility.
 mod ecosystem_registry;
+// Issue #1293: Governance framework with proposals, voting and enforcement.
+pub mod governance;
 
 // Issue #1011: Enhanced emergency pause mechanism.
 pub mod emergency_pause;
@@ -230,12 +232,14 @@ mod invoice_delegation;
 mod fraud_detection;
 // Issue #1265: Signature verification policy (multi-signature threshold, key revocation).
 mod signature_verification;
-// Issue #1330: Payment fee management (calculation, storage, updates, history).
-mod payment_fees;
-// Issue #1331: Payment reconciliation (mismatch detection, auto-correction, reporting).
-mod payment_reconciliation;
-// Issue #1337: Data integrity checks (checksums, hash verification, recovery, auditing).
-mod data_integrity;
+// Issue #1321: Advanced invoice search (engine, filters, pagination, ranking).
+pub mod invoice_search;
+// Issue #1323: Intelligent retry logic for failed payments.
+pub mod payment_retry;
+// Issue #1324: Payment aggregation for efficiency.
+pub mod payment_aggregation;
+// Issue #1325: Payment scheduling capabilities.
+pub mod payment_scheduling;
 
 use error::ContractError;
 use validation::assert_valid_bps;
@@ -21583,168 +21587,85 @@ impl SplitContract {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #1330: Payment fee management
+// Issue #1293: Governance and voting mechanisms
 // ---------------------------------------------------------------------------
 #[contractimpl]
 impl SplitContract {
-    /// Configure the platform fee for an invoice. Admin only.
-    pub fn set_payment_fee(
+    /// Create a new governance proposal. Requires the proposer's auth.
+    pub fn create_proposal(
         env: Env,
-        admin: Address,
-        invoice_id: u64,
-        fee_bps: u32,
-    ) -> payment_fees::FeeRecord {
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        assert_valid_bps(fee_bps);
-        payment_fees::set_fee(&env, &admin, invoice_id, fee_bps)
-    }
-
-    /// Return the fee record currently stored for an invoice, if any.
-    pub fn get_payment_fee(env: Env, invoice_id: u64) -> Option<payment_fees::FeeRecord> {
-        payment_fees::get_fee(&env, invoice_id)
-    }
-
-    /// Compute the fee owed for `amount` under the invoice's stored fee.
-    pub fn calculate_payment_fee(env: Env, invoice_id: u64, amount: i128) -> i128 {
-        payment_fees::calculate_fee(&env, invoice_id, amount)
-    }
-
-    /// Update the fee for an invoice, recording the change in history. Admin only.
-    pub fn update_payment_fee(
-        env: Env,
-        admin: Address,
-        invoice_id: u64,
-        fee_bps: u32,
-    ) -> payment_fees::FeeRecord {
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        assert_valid_bps(fee_bps);
-        payment_fees::update_fee(&env, &admin, invoice_id, fee_bps)
-    }
-
-    /// Full fee change history for an invoice, oldest first.
-    pub fn get_payment_fee_history(env: Env, invoice_id: u64) -> Vec<payment_fees::FeeHistoryEntry> {
-        payment_fees::get_history(&env, invoice_id)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1331: Payment reconciliation
-// ---------------------------------------------------------------------------
-#[contractimpl]
-impl SplitContract {
-    /// Reconcile recorded payments for an invoice against its funded total.
-    /// Returns the reconciliation report. Operator role or higher.
-    pub fn reconcile_payment(
-        env: Env,
-        admin: Address,
-        invoice_id: u64,
-    ) -> payment_reconciliation::ReconciliationReport {
-        require_not_paused(&env);
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        payment_reconciliation::reconcile(&env, &admin, invoice_id)
-    }
-
-    /// Apply a safe auto-correction for a detected reconciliation mismatch.
-    /// Operator role or higher.
-    pub fn auto_correct_payment(
-        env: Env,
-        admin: Address,
-        invoice_id: u64,
-    ) -> payment_reconciliation::CorrectionResult {
-        require_not_paused(&env);
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        payment_reconciliation::auto_correct(&env, &admin, invoice_id)
-    }
-
-    /// Return the most recent reconciliation report for an invoice, if any.
-    pub fn get_reconciliation_report(
-        env: Env,
-        invoice_id: u64,
-    ) -> Option<payment_reconciliation::ReconciliationReport> {
-        payment_reconciliation::get_report(&env, invoice_id)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1337: Data integrity checks
-// ---------------------------------------------------------------------------
-#[contractimpl]
-impl SplitContract {
-    /// Verify the stored integrity checksum for an invoice. Operator role or higher.
-    pub fn verify_integrity(
-        env: Env,
-        admin: Address,
-        invoice_id: u64,
-    ) -> data_integrity::IntegrityReport {
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        data_integrity::verify(&env, &admin, invoice_id)
-    }
-
-    /// Attempt a safe recovery when an integrity check fails. Operator role or higher.
-    pub fn recover_integrity(
-        env: Env,
-        admin: Address,
-        invoice_id: u64,
-    ) -> data_integrity::RecoveryResult {
-        require_not_paused(&env);
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        data_integrity::recover(&env, &admin, invoice_id)
-    }
-
-    /// Return the integrity audit log for an invoice, oldest first.
-    pub fn get_integrity_audit_log(
-        env: Env,
-        invoice_id: u64,
-    ) -> Vec<data_integrity::IntegrityAuditEntry> {
-        data_integrity::get_audit_log(&env, invoice_id)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Issue #1329: Payment webhook entry points
-// ---------------------------------------------------------------------------
-#[contractimpl]
-impl SplitContract {
-    /// Register a webhook endpoint for payment events. Creator or admin only.
-    pub fn register_payment_webhook(
-        env: Env,
-        caller: Address,
-        url: String,
-        secret: BytesN<32>,
+        proposer: Address,
+        title: Symbol,
+        description: Symbol,
+        voting_start: u64,
+        voting_end: u64,
+        quorum_bps: u32,
+        approval_bps: u32,
     ) -> u64 {
         require_not_paused(&env);
-        caller.require_auth();
-        webhooks::register_webhook(&env, &caller, url, secret)
+        proposer.require_auth();
+        governance::create_proposal(
+            &env,
+            &proposer,
+            title,
+            description,
+            voting_start,
+            voting_end,
+            quorum_bps,
+            approval_bps,
+        )
+        .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
-    /// Remove a previously registered webhook. Creator or admin only.
-    pub fn unregister_payment_webhook(env: Env, caller: Address, webhook_id: u64) {
-        require_not_paused(&env);
-        caller.require_auth();
-        webhooks::unregister_webhook(&env, &caller, webhook_id)
-    }
-
-    /// List all registered webhooks.
-    pub fn get_payment_webhooks(env: Env) -> Vec<webhooks::WebhookRegistration> {
-        webhooks::list_webhooks(&env)
-    }
-
-    /// Deliver a payment event to all registered webhooks, applying retry logic.
-    /// Operator role or higher.
-    pub fn deliver_payment_webhook(
+    /// Cast a vote on an active proposal. Requires the voter's auth.
+    pub fn cast_vote(
         env: Env,
-        admin: Address,
-        event: webhooks::WebhookEvent,
-    ) -> u32 {
+        voter: Address,
+        proposal_id: u64,
+        support: bool,
+        weight: i128,
+    ) {
         require_not_paused(&env);
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        webhooks::deliver_event(&env, &event)
+        voter.require_auth();
+        governance::cast_vote(&env, &voter, proposal_id, support, weight)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
-    /// Retry delivery for a previously failed webhook delivery. Operator role or higher.
-    pub fn retry_payment_webhook(env: Env, admin: Address, delivery_id: u64) -> bool {
+    /// Fetch a proposal by id.
+    pub fn get_proposal(env: Env, proposal_id: u64) -> governance::Proposal {
+        governance::get_proposal(&env, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Fetch the vote record for a voter on a proposal, if any.
+    pub fn get_vote(
+        env: Env,
+        proposal_id: u64,
+        voter: Address,
+    ) -> Option<governance::VoteRecord> {
+        governance::get_vote(&env, proposal_id, &voter)
+    }
+
+    /// Current vote tallies for a proposal.
+    pub fn get_proposal_tally(env: Env, proposal_id: u64) -> governance::ProposalTally {
+        governance::get_tally(&env, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Cancel a proposal. Only the original proposer may cancel.
+    pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u64) {
         require_not_paused(&env);
-        require_admin_role(&env, &admin, AdminRole::Operator);
-        webhooks::retry_delivery(&env, delivery_id)
+        caller.require_auth();
+        governance::cancel_proposal(&env, &caller, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Execute a proposal that has passed its voting window and thresholds.
+    /// Requires the caller's auth; enforcement is recorded on-chain.
+    pub fn execute_proposal(env: Env, caller: Address, proposal_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        governance::execute_proposal(&env, &caller, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 }

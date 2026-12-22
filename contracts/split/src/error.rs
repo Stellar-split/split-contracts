@@ -189,6 +189,24 @@ pub enum ContractError {
     NoPendingProposal = 84,
     /// Caller has already approved the pending change proposal.
     ProposalAlreadyApproved = 85,
+    /// Issue #1293: The referenced governance proposal does not exist in storage.
+    ProposalNotFound = 86,
+    /// Issue #1293: The governance proposal is not in an active voting state.
+    ProposalNotActive = 87,
+    /// Issue #1293: Voting on the proposal has already closed.
+    VotingClosed = 88,
+    /// Issue #1293: The caller has already cast a vote on this proposal.
+    AlreadyVoted = 89,
+    /// Issue #1293: The proposal did not reach the required quorum.
+    QuorumNotMet = 90,
+    /// Issue #1293: The proposal did not pass and cannot be executed.
+    ProposalNotPassed = 91,
+    /// Issue #1293: The proposal has already been executed.
+    ProposalAlreadyExecuted = 92,
+    /// Issue #1294: A payment amount is below the minimum distributable unit (dust).
+    DustAmount = 93,
+    /// Issue #1294: The distribution total does not match the expected invoice total.
+    InvalidDistributionTotal = 94,
 }
 
 /// Issue #952: Human-readable, actionable recovery suggestions for every
@@ -459,6 +477,33 @@ pub mod recovery {
             }
             ContractError::ProposalAlreadyApproved => {
                 "Caller has already approved this proposal; wait for other collaborators to approve."
+            }
+            ContractError::ProposalNotFound => {
+                "Verify the governance proposal id exists; create the proposal first."
+            }
+            ContractError::ProposalNotActive => {
+                "The proposal is not open for voting; check its status before voting."
+            }
+            ContractError::VotingClosed => {
+                "The voting window for this proposal has closed; no further votes are accepted."
+            }
+            ContractError::AlreadyVoted => {
+                "The caller has already voted on this proposal; each voter may vote once."
+            }
+            ContractError::QuorumNotMet => {
+                "The proposal did not reach the required quorum; collect more votes before execution."
+            }
+            ContractError::ProposalNotPassed => {
+                "The proposal did not pass; it cannot be executed."
+            }
+            ContractError::ProposalAlreadyExecuted => {
+                "This proposal has already been executed; do not retry execution."
+            }
+            ContractError::DustAmount => {
+                "Increase the amount above the minimum distributable unit; dust amounts are rejected."
+            }
+            ContractError::InvalidDistributionTotal => {
+                "Ensure the distribution amounts sum exactly to the expected invoice total."
             }
         }
     }
