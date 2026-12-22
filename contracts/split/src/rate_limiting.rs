@@ -24,8 +24,9 @@
 //! |-------------------|------------|-------------------------------|------------------------------------|
 //! | `rl_cfg(op)`      | persistent | `RateLimitConfig`             | Per-operation config               |
 //! | `rl_state(op, u)` | persistent | `RateLimitState`              | Per-(operation, user) state        |
-//! | `rl_analytics`    | instance   | `RateLimitAnalytics`          | Aggregate analytics                |
+//! | `rl_anlytc`       | instance   | `RateLimitAnalytics`          | Aggregate analytics                |
 //! | `rl_ops`          | instance   | `Vec<Symbol>`                 | Registered operation names         |
+//! | `rl_exempt`       | instance   | `Vec<Address>`                | Exempt (whitelisted) callers       |
 
 use soroban_sdk::{contracttype, symbol_short, Address, Env, Symbol, Vec};
 
@@ -129,6 +130,10 @@ fn ops_key() -> Symbol {
     symbol_short!("rl_ops")
 }
 
+fn exempt_key() -> Symbol {
+    symbol_short!("rl_exempt")
+}
+
 // ---------------------------------------------------------------------------
 // Configuration management
 // ---------------------------------------------------------------------------
@@ -199,6 +204,51 @@ pub fn get_operations(env: &Env) -> Vec<Symbol> {
 }
 
 // ---------------------------------------------------------------------------
+// Exceptions / whitelist
+// ---------------------------------------------------------------------------
+
+/// Return all exempt (whitelisted) callers.
+pub fn get_exempt_callers(env: &Env) -> Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&exempt_key())
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// True when `user` is exempt from all rate limits.
+pub fn is_exempt(env: &Env, user: &Address) -> bool {
+    get_exempt_callers(env).iter().any(|u| &u == user)
+}
+
+/// Add a caller to the exemption list. Idempotent.
+pub fn add_exempt_caller(env: &Env, user: &Address) {
+    let mut exempt = get_exempt_callers(env);
+    if !exempt.iter().any(|u| &u == user) {
+        exempt.push_back(user.clone());
+        env.storage().instance().set(&exempt_key(), &exempt);
+        emit_exempt_changed(env, user, true);
+    }
+}
+
+/// Remove a caller from the exemption list. Idempotent.
+pub fn remove_exempt_caller(env: &Env, user: &Address) {
+    let exempt = get_exempt_callers(env);
+    let mut new_exempt = Vec::new(env);
+    let mut removed = false;
+    for u in exempt.iter() {
+        if &u == user {
+            removed = true;
+        } else {
+            new_exempt.push_back(u);
+        }
+    }
+    if removed {
+        env.storage().instance().set(&exempt_key(), &new_exempt);
+        emit_exempt_changed(env, user, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Per-user state
 // ---------------------------------------------------------------------------
 
@@ -229,10 +279,11 @@ fn effective_window_secs(config: &RateLimitConfig, streak: u32) -> u64 {
     if !config.backoff_enabled || streak == 0 {
         return config.window_secs;
     }
-    let multiplier = 1u32 << streak.min(MAX_BACKOFF_MULTIPLIER);
-    config
-        .window_secs
-        .saturating_mul(multiplier.min(MAX_BACKOFF_MULTIPLIER) as u64)
+    // Cap the streak so the shift never overflows.
+    let steps = streak.min(MAX_BACKOFF_MULTIPLIER);
+    let multiplier = 1u64.checked_shl(steps).unwrap_or(u64::MAX);
+    let multiplier = multiplier.min(MAX_BACKOFF_MULTIPLIER as u64);
+    config.window_secs.saturating_mul(multiplier)
 }
 
 /// Check whether `user` may make another call to `op` right now.
@@ -241,7 +292,7 @@ fn effective_window_secs(config: &RateLimitConfig, streak: u32) -> u64 {
 /// [`record_call`] after a successful call to commit the counter increment.
 pub fn check(env: &Env, op: &Symbol, user: &Address) -> CheckResult {
     let config = get_config(env, op);
-    if !config.is_active() {
+    if !config.is_active() || is_exempt(env, user) {
         return CheckResult::Allowed {
             remaining: u32::MAX,
         };
@@ -274,7 +325,7 @@ pub fn check(env: &Env, op: &Symbol, user: &Address) -> CheckResult {
 /// Call this immediately after `check` returns `Allowed`.
 pub fn record_call(env: &Env, op: &Symbol, user: &Address) {
     let config = get_config(env, op);
-    if !config.is_active() {
+    if !config.is_active() || is_exempt(env, user) {
         return;
     }
 
@@ -411,5 +462,12 @@ fn emit_user_state_reset(env: &Env, op: &Symbol, user: &Address) {
     env.events().publish(
         (symbol_short!("rl"), symbol_short!("st_reset")),
         (op.clone(), user.clone()),
+    );
+}
+
+fn emit_exempt_changed(env: &Env, user: &Address, exempt: bool) {
+    env.events().publish(
+        (symbol_short!("rl"), symbol_short!("exempt")),
+        (user.clone(), exempt),
     );
 }

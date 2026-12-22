@@ -81,6 +81,9 @@ mod constants;
 mod error;
 mod payment_schedule_optimizer;
 mod payment_orchestration;
+// Issue #1326: Payment confirmation state management.
+pub mod payment_confirmation;
+pub mod payment_history;
 // Issue #1219: Event filtering and query capabilities for invoice events.
 mod invoice_event_filtering;
 // Issue #1220: Comprehensive contract state validation.
@@ -121,6 +124,8 @@ pub mod compression;
 mod zk_commitment_verifier;
 pub mod aggregation;
 pub mod template_library;
+// Issue #1328: Payment-specific analytics dashboard.
+pub mod payment_analytics;
 
 #[cfg(test)]
 mod test;
@@ -171,6 +176,18 @@ mod doc_generation;
 // Issue #1282: Environment-independent test assertions, mock factories and coverage tracker.
 #[cfg(test)]
 mod test_assertions;
+// Issue #1332: access control system tests.
+#[cfg(test)]
+mod access_control_tests;
+// Issue #1334: rate limiting tests.
+#[cfg(test)]
+mod rate_limiting_tests;
+// Issue #1335: contract state validation tests.
+#[cfg(test)]
+mod state_validation_tests;
+// Issue #1336: transaction validation tests.
+#[cfg(test)]
+mod transaction_validation_tests;
 // Issue #1281: Contract lifecycle state machine.
 mod contract_lifecycle;
 mod cooperative;
@@ -197,6 +214,14 @@ pub mod dispute_notifications;
 pub mod dispute_recovery;
 // Issue #1264: role hierarchy and permission checks.
 pub mod access_control;
+// Issue #1332: comprehensive access control (roles, permissions, enforcement, audit).
+pub mod access_control_system;
+// Issue #1334: rate limiting for contract operations.
+pub mod rate_limiting_rules;
+// Issue #1335: contract state validation and invariant enforcement.
+pub mod state_validation;
+// Issue #1336: transaction-level validation.
+pub mod transaction_validation;
 
 // Issue #1033: Analytics and monitoring for usage tracking and alerts.
 mod analytics;
@@ -210,6 +235,8 @@ mod ml_prediction;
 mod business_hooks;
 // Issue #1289: Ecosystem protocol registry, standard compliance and version compatibility.
 mod ecosystem_registry;
+// Issue #1293: Governance framework with proposals, voting and enforcement.
+pub mod governance;
 
 // Issue #1011: Enhanced emergency pause mechanism.
 pub mod emergency_pause;
@@ -230,6 +257,14 @@ mod invoice_delegation;
 mod fraud_detection;
 // Issue #1265: Signature verification policy (multi-signature threshold, key revocation).
 mod signature_verification;
+// Issue #1321: Advanced invoice search (engine, filters, pagination, ranking).
+pub mod invoice_search;
+// Issue #1323: Intelligent retry logic for failed payments.
+pub mod payment_retry;
+// Issue #1324: Payment aggregation for efficiency.
+pub mod payment_aggregation;
+// Issue #1325: Payment scheduling capabilities.
+pub mod payment_scheduling;
 
 use error::ContractError;
 use validation::assert_valid_bps;
@@ -20448,6 +20483,8 @@ impl SplitContract {
     /// Operator role or higher. Applies to operations recorded afterwards.
     pub fn set_rollback_window(env: Env, admin: Address, window_secs: u64) {
         require_admin_role(&env, &admin, AdminRole::Operator);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageConfig);
+        rate_limiting_rules::check_rate_limit(&env, &admin, rate_limiting_rules::Operation::ConfigManagement);
         assert!(
             window_secs >= MIN_ROLLBACK_WINDOW_SECS && window_secs <= MAX_ROLLBACK_WINDOW_SECS,
             "invalid rollback window"
@@ -20470,10 +20507,13 @@ impl SplitContract {
     ) -> u64 {
         require_not_paused(&env);
         caller.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &caller, rate_limiting_rules::Operation::InvoiceMutation);
         let mut invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
         require_creator_or_cocreator(&invoice, &caller);
         assert!(invoice.status == InvoiceStatus::Pending, "invoice not pending");
         assert!(new_deadline > env.ledger().timestamp(), "deadline must be in the future");
+        transaction_validation::validate_deadline_update(&env, &invoice, new_deadline);
 
         let before = snapshot_operation_state(&invoice);
         invoice.deadline = new_deadline;
@@ -20492,10 +20532,13 @@ impl SplitContract {
     ) -> u64 {
         require_not_paused(&env);
         caller.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &caller, rate_limiting_rules::Operation::InvoiceMutation);
         let mut invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
         require_creator_or_cocreator(&invoice, &caller);
         assert!(invoice.status == InvoiceStatus::Pending, "invoice not pending");
         assert!(invoice.funded == 0, "invoice already funded");
+        transaction_validation::validate_amount_update(&env, &invoice, &new_amounts);
         assert!(
             new_amounts.len() == invoice.recipients.len(),
             "amounts length mismatch"
@@ -20518,7 +20561,9 @@ impl SplitContract {
     pub fn reversible_cancel_invoice(env: Env, caller: Address, invoice_id: u64) -> u64 {
         require_not_paused(&env);
         caller.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &caller, rate_limiting_rules::Operation::InvoiceMutation);
         let mut invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
         require_creator_or_cocreator(&invoice, &caller);
         assert!(invoice.status == InvoiceStatus::Pending, "invoice not pending");
         assert!(invoice.funded == 0, "invoice already funded");
@@ -20539,6 +20584,7 @@ impl SplitContract {
     pub fn undo_operation(env: Env, caller: Address, op_id: u64) {
         require_not_paused(&env);
         caller.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &caller, rate_limiting_rules::Operation::InvoiceMutation);
         let mut op: ReversibleOp = env
             .storage()
             .persistent()
@@ -20599,6 +20645,90 @@ impl SplitContract {
     // Issue #1012: Encryption
     // -----------------------------------------------------------------------
 
+    /// Issue #1332: grant a role to an address (access control system).
+    pub fn ac_grant_role(
+        env: Env,
+        admin: Address,
+        target: Address,
+        role: access_control_system::Role,
+    ) {
+        require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageRoles);
+        access_control_system::grant_role(&env, &admin, &target, role);
+    }
+
+    /// Issue #1332: revoke a role from an address.
+    pub fn ac_revoke_role(
+        env: Env,
+        admin: Address,
+        target: Address,
+        role: access_control_system::Role,
+    ) {
+        require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageRoles);
+        access_control_system::revoke_role(&env, &admin, &target, role);
+    }
+
+    /// Issue #1332: check whether `address` holds `permission`.
+    pub fn ac_has_permission(
+        env: Env,
+        address: Address,
+        permission: access_control_system::Permission,
+    ) -> bool {
+        access_control_system::has_permission(&env, &address, permission)
+    }
+
+    /// Issue #1332: access control audit log.
+    pub fn ac_audit_log(env: Env) -> Vec<access_control_system::AccessAuditEntry> {
+        access_control_system::audit_log(&env)
+    }
+
+    /// Issue #1334: configure a rate limit rule for an operation.
+    pub fn rl_set_rule(
+        env: Env,
+        admin: Address,
+        operation: rate_limiting_rules::Operation,
+        max_requests: u32,
+        window_secs: u64,
+    ) {
+        require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageConfig);
+        rate_limiting_rules::set_rule(&env, operation, max_requests, window_secs);
+    }
+
+    /// Issue #1334: exempt an address from rate limiting.
+    pub fn rl_set_exempt(env: Env, admin: Address, address: Address, exempt: bool) {
+        require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageConfig);
+        rate_limiting_rules::set_exempt(&env, &address, exempt);
+    }
+
+    /// Issue #1334: remaining quota for `address` on `operation`.
+    pub fn rl_remaining(
+        env: Env,
+        address: Address,
+        operation: rate_limiting_rules::Operation,
+    ) -> u32 {
+        rate_limiting_rules::remaining(&env, &address, operation)
+    }
+
+    /// Issue #1335: validate the stored state of an invoice.
+    pub fn sv_validate_invoice(env: Env, invoice_id: u64) -> bool {
+        let invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice)
+    }
+
+    /// Issue #1335: run the full contract state invariant check.
+    pub fn sv_check_invariants(env: Env) -> bool {
+        state_validation::check_invariants(&env)
+    }
+
+    /// Issue #1336: validate a prospective payment transaction.
+    pub fn tv_validate_payment(env: Env, invoice_id: u64, payer: Address, amount: i128) -> bool {
+        let invoice = load_invoice(&env, invoice_id);
+        transaction_validation::validate_payment_transaction(&env, &invoice, &payer, amount)
+    }
+
     /// Set the initial encryption key. Requires admin auth. Can only be called
     /// once; use `rotate_encryption_key` for subsequent keys.
     pub fn set_encryption_key(
@@ -20608,6 +20738,8 @@ impl SplitContract {
         key_data: BytesN<32>,
     ) {
         require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageKeys);
+        rate_limiting_rules::check_rate_limit(&env, &admin, rate_limiting_rules::Operation::KeyManagement);
         let _ = admin;
 
         assert!(current_key_version(&env) == 0, "encryption key already set");
@@ -20644,6 +20776,8 @@ impl SplitContract {
         key_data: BytesN<32>,
     ) {
         require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageKeys);
+        rate_limiting_rules::check_rate_limit(&env, &admin, rate_limiting_rules::Operation::KeyManagement);
         let _ = admin;
 
         let old_version = current_key_version(&env);
@@ -20808,6 +20942,8 @@ impl SplitContract {
     /// Assign a role to an address. Requires admin auth.
     pub fn assign_role(env: Env, admin: Address, address: Address, role: Role) {
         require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageRoles);
+        rate_limiting_rules::check_rate_limit(&env, &admin, rate_limiting_rules::Operation::RoleManagement);
         let _ = admin;
 
         let role_sym = role_to_symbol(&env, &role);
@@ -20851,6 +20987,8 @@ impl SplitContract {
     /// Revoke a role from an address. Requires admin auth.
     pub fn revoke_role(env: Env, admin: Address, address: Address, role: Role) {
         require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageRoles);
+        rate_limiting_rules::check_rate_limit(&env, &admin, rate_limiting_rules::Operation::RoleManagement);
         let _ = admin;
 
         let role_sym = role_to_symbol(&env, &role);
@@ -21173,6 +21311,8 @@ impl SplitContract {
     /// by scanning existing invoices. Requires admin auth.
     pub fn create_query_index(env: Env, admin: Address, index_type: Symbol) {
         require_admin(&env);
+        access_control_system::require_permission(&env, &admin, access_control_system::Permission::ManageIndexes);
+        rate_limiting_rules::check_rate_limit(&env, &admin, rate_limiting_rules::Operation::IndexManagement);
         let _ = admin;
 
         // Initialize metrics if not already set.
@@ -21281,10 +21421,12 @@ impl SplitContract {
     ) -> u32 {
         require_fn_not_paused(&env, &symbol_short!("attach"));
         caller.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &caller, rate_limiting_rules::Operation::InvoiceMutation);
         assert!(size_bytes > 0 && size_bytes <= MAX_INVOICE_ATTACHMENT_BYTES, "InvalidAmount");
         assert!(uri.len() > 0, "InvalidArgument");
 
         let invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
         assert!(can_manage_invoice(&invoice, &caller), "NotAuthorizedCollaborator");
         assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
 
@@ -21326,7 +21468,9 @@ impl SplitContract {
     /// results locally when more than one term is supplied.
     pub fn add_invoice_search_term(env: Env, caller: Address, invoice_id: u64, term: Symbol) {
         caller.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &caller, rate_limiting_rules::Operation::InvoiceMutation);
         let invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
         assert!(can_manage_invoice(&invoice, &caller), "NotAuthorizedCollaborator");
         assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
 
@@ -21400,7 +21544,9 @@ impl SplitContract {
     pub fn create_escrow_account(env: Env, creator: Address, invoice_id: u64) -> EscrowAccount {
         require_fn_not_paused(&env, &symbol_short!("escrow"));
         creator.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &creator, rate_limiting_rules::Operation::EscrowManagement);
         let invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
         assert!(can_manage_invoice(&invoice, &creator), "NotAuthorizedCollaborator");
         assert!(invoice.status == InvoiceStatus::Pending, "InvalidStatus");
         let key = escrow_account_key(invoice_id);
@@ -21453,7 +21599,10 @@ impl SplitContract {
     /// release flow, preserving all existing payment and dispute guards.
     pub fn release_escrow_account(env: Env, creator: Address, invoice_id: u64) {
         creator.require_auth();
+        rate_limiting_rules::check_rate_limit(&env, &creator, rate_limiting_rules::Operation::EscrowManagement);
         let invoice = load_invoice(&env, invoice_id);
+        state_validation::validate_invoice_state(&env, &invoice);
+        transaction_validation::validate_release_transaction(&env, &invoice);
         assert!(can_manage_invoice(&invoice, &creator), "NotAuthorizedCollaborator");
         Self::release_invoice(env, creator, invoice_id, None);
     }
@@ -21468,6 +21617,11 @@ impl SplitContract {
     /// data already collected while recording is off.
     pub fn set_analytics_enabled(env: Env, enabled: bool) {
         require_admin(&env);
+        access_control_system::require_permission(
+            &env,
+            &env.current_contract_address(),
+            access_control_system::Permission::ManageConfig,
+        );
         analytics::set_enabled(&env, enabled);
     }
 
@@ -21510,18 +21664,33 @@ impl SplitContract {
     /// Register an alert rule and return its id. Admin only.
     pub fn add_alert_rule(env: Env, rule: monitoring::AlertRule) -> u32 {
         require_admin(&env);
+        access_control_system::require_permission(
+            &env,
+            &env.current_contract_address(),
+            access_control_system::Permission::ManageMonitoring,
+        );
         monitoring::add_rule(&env, rule).unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
     /// Remove an alert rule. Admin only.
     pub fn remove_alert_rule(env: Env, rule_id: u32) {
         require_admin(&env);
+        access_control_system::require_permission(
+            &env,
+            &env.current_contract_address(),
+            access_control_system::Permission::ManageMonitoring,
+        );
         monitoring::remove_rule(&env, rule_id).unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
     /// Enable or disable an alert rule. Admin only.
     pub fn set_alert_rule_enabled(env: Env, rule_id: u32, enabled: bool) {
         require_admin(&env);
+        access_control_system::require_permission(
+            &env,
+            &env.current_contract_address(),
+            access_control_system::Permission::ManageMonitoring,
+        );
         monitoring::set_rule_enabled(&env, rule_id, enabled)
             .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
@@ -21535,6 +21704,11 @@ impl SplitContract {
     /// `on_alert(alert)` calls. Admin only.
     pub fn set_alert_receiver(env: Env, receiver: Option<Address>) {
         require_admin(&env);
+        access_control_system::require_permission(
+            &env,
+            &env.current_contract_address(),
+            access_control_system::Permission::ManageMonitoring,
+        );
         monitoring::set_receiver(&env, &receiver);
     }
 
@@ -21547,6 +21721,11 @@ impl SplitContract {
     /// Mark an alert as handled. Admin only.
     pub fn acknowledge_alert(env: Env, alert_id: u64) {
         require_admin(&env);
+        access_control_system::require_permission(
+            &env,
+            &env.current_contract_address(),
+            access_control_system::Permission::ManageMonitoring,
+        );
         monitoring::acknowledge(&env, alert_id).unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
@@ -21577,184 +21756,85 @@ impl SplitContract {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #1339: Comprehensive security audit logging
+// Issue #1293: Governance and voting mechanisms
 // ---------------------------------------------------------------------------
 #[contractimpl]
 impl SplitContract {
-    /// Register `reader` as an authorised audit log reader. Admin only.
-    pub fn add_audit_reader(env: Env, reader: Address) {
-        let admin = require_admin(&env);
-        audit_logging::add_reader(&env, &admin, reader);
-    }
-
-    /// Remove a previously registered audit log reader. Admin only.
-    pub fn remove_audit_reader(env: Env, reader: Address) {
-        let admin = require_admin(&env);
-        audit_logging::remove_reader(&env, &admin, &reader);
-    }
-
-    /// List all authorised audit log readers.
-    pub fn get_audit_readers(env: Env) -> Vec<Address> {
-        audit_logging::get_readers(&env)
-    }
-
-    /// Configure the audit log retention window in seconds. Admin only.
-    pub fn set_audit_retention(env: Env, secs: u64) {
-        require_admin(&env);
-        audit_logging::set_retention_secs(&env, secs);
-    }
-
-    /// Return the configured audit log retention window in seconds.
-    pub fn get_audit_retention(env: Env) -> u64 {
-        audit_logging::get_retention_secs(&env)
-    }
-
-    /// Append a tamper-evident, hash-chained security audit log entry.
-    /// Callable by the contract admin or a registered security auditor.
-    pub fn log_audit_event(
+    /// Create a new governance proposal. Requires the proposer's auth.
+    pub fn create_proposal(
         env: Env,
-        actor: Address,
-        kind: audit_logging::LogEventKind,
-        action: Symbol,
-        invoice_id: u64,
-        data_hash: Option<BytesN<32>>,
-        note: String,
+        proposer: Address,
+        title: Symbol,
+        description: Symbol,
+        voting_start: u64,
+        voting_end: u64,
+        quorum_bps: u32,
+        approval_bps: u32,
     ) -> u64 {
-        security_audit::require_auditor(&env, &actor);
-        audit_logging::append(&env, kind, action, &actor, invoice_id, data_hash, note)
+        require_not_paused(&env);
+        proposer.require_auth();
+        governance::create_proposal(
+            &env,
+            &proposer,
+            title,
+            description,
+            voting_start,
+            voting_end,
+            quorum_bps,
+            approval_bps,
+        )
+        .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
-    /// Fetch a single compliance audit log entry by sequence number.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_entry(
+    /// Cast a vote on an active proposal. Requires the voter's auth.
+    pub fn cast_vote(
         env: Env,
-        caller: Address,
-        seq: u64,
-    ) -> Option<audit_logging::ComplianceLogEntry> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::get_entry(&env, seq)
+        voter: Address,
+        proposal_id: u64,
+        support: bool,
+        weight: i128,
+    ) {
+        require_not_paused(&env);
+        voter.require_auth();
+        governance::cast_vote(&env, &voter, proposal_id, support, weight)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
-    /// Fetch up to `limit` compliance audit log entries starting at `from_seq`.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_entries(
+    /// Fetch a proposal by id.
+    pub fn get_proposal(env: Env, proposal_id: u64) -> governance::Proposal {
+        governance::get_proposal(&env, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Fetch the vote record for a voter on a proposal, if any.
+    pub fn get_vote(
         env: Env,
-        caller: Address,
-        from_seq: u64,
-        limit: u32,
-    ) -> Vec<audit_logging::ComplianceLogEntry> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::get_entries_from(&env, from_seq, limit)
+        proposal_id: u64,
+        voter: Address,
+    ) -> Option<governance::VoteRecord> {
+        governance::get_vote(&env, proposal_id, &voter)
     }
 
-    /// Fetch live audit entries whose timestamp falls in `[from_ts, to_ts]` inclusive.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_entries_in_range(
-        env: Env,
-        caller: Address,
-        from_ts: u64,
-        to_ts: u64,
-        max_results: u32,
-    ) -> Vec<audit_logging::ComplianceLogEntry> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::entries_in_range(&env, from_ts, to_ts, max_results)
+    /// Current vote tallies for a proposal.
+    pub fn get_proposal_tally(env: Env, proposal_id: u64) -> governance::ProposalTally {
+        governance::get_tally(&env, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
-    /// Fetch live audit entries initiated by `actor`.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_entries_by_actor(
-        env: Env,
-        caller: Address,
-        actor: Address,
-        max_results: u32,
-    ) -> Vec<audit_logging::ComplianceLogEntry> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::entries_by_actor(&env, &actor, max_results)
+    /// Cancel a proposal. Only the original proposer may cancel.
+    pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        governance::cancel_proposal(&env, &caller, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
-    /// Fetch live audit entries matching `action`.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_entries_by_action(
-        env: Env,
-        caller: Address,
-        action: Symbol,
-        max_results: u32,
-    ) -> Vec<audit_logging::ComplianceLogEntry> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::entries_by_action(&env, &action, max_results)
-    }
-
-    /// Fetch live audit entries matching `kind`.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_entries_by_kind(
-        env: Env,
-        caller: Address,
-        kind: audit_logging::LogEventKind,
-        max_results: u32,
-    ) -> Vec<audit_logging::ComplianceLogEntry> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::entries_by_kind(&env, kind, max_results)
-    }
-
-    /// Fetch lifetime action tracking metrics for `action`.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_action_metrics(
-        env: Env,
-        caller: Address,
-        action: Symbol,
-    ) -> Option<audit_logging::ActionMetrics> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::get_action_metrics(&env, &action)
-    }
-
-    /// Fetch lifetime actor activity summary for `actor`.
-    /// Callable by the contract admin or an authorised audit reader.
-    pub fn get_audit_actor_activity(
-        env: Env,
-        caller: Address,
-        actor: Address,
-    ) -> Option<audit_logging::ActorActivity> {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::get_actor_activity(&env, &actor)
-    }
-
-    /// Return aggregate statistics for the compliance audit log.
-    pub fn get_audit_stats(env: Env) -> audit_logging::AuditStats {
-        audit_logging::get_stats(&env)
-    }
-
-    /// Return the current cryptographic SHA-256 chain tip of the audit log.
-    pub fn get_audit_chain_tip(env: Env) -> BytesN<32> {
-        audit_logging::get_chain_tip(&env)
-    }
-
-    /// Verify the hash commitment and chain linkage of a single live entry.
-    pub fn verify_audit_entry(env: Env, seq: u64) -> bool {
-        audit_logging::verify_entry(&env, seq)
-    }
-
-    /// Verify the integrity of the entire live audit log hash chain and emit
-    /// a tamper alert event if tampering is detected.
-    pub fn verify_audit_log_integrity(env: Env) -> audit_logging::IntegrityReport {
-        audit_logging::detect_tampering(&env)
-    }
-
-    /// Generate a comprehensive windowed security audit report including live
-    /// hash-chain integrity status. Callable by admin or an authorised reader.
-    pub fn generate_security_audit_report(
-        env: Env,
-        caller: Address,
-        from_ts: u64,
-        to_ts: u64,
-    ) -> audit_logging::AuditReport {
-        audit_logging::require_authorised_reader(&env, &caller);
-        audit_logging::generate_report(&env, from_ts, to_ts)
-    }
-
-    /// Purge audit log entries older than the configured retention window while
-    /// preserving the hash-chain anchor. Admin only.
-    pub fn purge_expired_audit_logs(env: Env) -> u64 {
-        let admin = require_admin(&env);
-        audit_logging::purge_expired(&env, &admin)
+    /// Execute a proposal that has passed its voting window and thresholds.
+    /// Requires the caller's auth; enforcement is recorded on-chain.
+    pub fn execute_proposal(env: Env, caller: Address, proposal_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        governance::execute_proposal(&env, &caller, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 }

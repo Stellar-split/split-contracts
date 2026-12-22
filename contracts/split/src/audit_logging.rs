@@ -76,8 +76,12 @@ pub enum LogEventKind {
     UpgradeEvent = 4,
     /// A rate-limiting event (limit hit, backoff applied).
     RateLimitEvent = 5,
+    /// A data integrity event (checksum, hash verification, recovery).
+    IntegrityEvent = 6,
+    /// A payment reconciliation event (mismatch detection, auto-correction).
+    ReconciliationEvent = 7,
     /// Any other event not covered above.
-    Other = 6,
+    Other = 8,
 }
 
 /// A single tamper-evident, hash-chained compliance log entry.
@@ -117,113 +121,22 @@ pub struct AuditStats {
     pub total_appended: u64,
     /// Total entries purged via retention sweeps.
     pub total_purged: u64,
-    /// Count of entries per `LogEventKind` discriminant (0–6).
+    /// Count of entries per `LogEventKind` discriminant (0–8).
     pub counts_by_kind: Map<u32, u64>,
 }
 
-/// Lifetime tracking metrics for a specific action symbol.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActionMetrics {
-    /// Action tag being tracked.
-    pub action: Symbol,
-    /// Total number of times this action has been logged.
-    pub count: u64,
-    /// Ledger timestamp when this action was first observed.
-    pub first_timestamp: u64,
-    /// Ledger timestamp when this action was most recently observed.
-    pub last_timestamp: u64,
-    /// Most recent actor to trigger this action.
-    pub last_actor: Address,
-    /// Sequence number of the most recent entry for this action.
-    pub last_seq: u64,
-}
-
-/// Lifetime activity summary tracked for a single actor address.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActorActivity {
-    /// Actor address being tracked.
-    pub actor: Address,
-    /// Total number of logged actions initiated by this actor.
-    pub total_actions: u64,
-    /// Most recent action symbol performed by this actor.
-    pub last_action: Symbol,
-    /// Ledger timestamp of the actor's most recent logged action.
-    pub last_timestamp: u64,
-    /// Sequence number of the actor's most recent log entry.
-    pub last_seq: u64,
-    /// Per-`LogEventKind` counts for this actor.
-    pub counts_by_kind: Map<u32, u64>,
-}
-
-/// Classification of a tamper detection failure.
+/// Outcome of an access-control decision recorded in the audit log.
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TamperReason {
-    /// No tampering detected; the hash chain is intact.
-    None = 0,
-    /// A sequence number within the live `[head..=tail]` range is missing.
-    MissingEntry = 1,
-    /// An entry's stored `entry_hash` does not match its recomputed digest.
-    HashMismatch = 2,
-    /// An entry's `prev_hash` does not match the preceding entry's `entry_hash`
-    /// (or the head anchor for the oldest live entry).
-    ChainLinkBroken = 3,
-    /// The recorded global chain tip does not match the final verified hash.
-    TipHashMismatch = 4,
-}
-
-/// Result of running cryptographic tamper detection across the live audit log.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IntegrityReport {
-    /// `true` iff every live entry and chain link verified and the tip matches.
-    pub valid: bool,
-    /// Number of live entries inspected during verification.
-    pub checked_entries: u64,
-    /// First sequence number where tampering was detected, if any.
-    pub first_invalid_seq: Option<u64>,
-    /// Reason verification failed (`TamperReason::None` when `valid == true`).
-    pub reason: TamperReason,
-    /// Recorded global chain tip hash (32 zero bytes when log is empty).
-    pub tip_hash: BytesN<32>,
-    /// Ledger timestamp when verification executed.
-    pub verified_at: u64,
-}
-
-/// Comprehensive security audit report covering a timestamp window.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuditReport {
-    /// Start of the reporting window (inclusive).
-    pub from_ts: u64,
-    /// End of the reporting window (inclusive).
-    pub to_ts: u64,
-    /// Ledger timestamp when the report was generated.
-    pub generated_at: u64,
-    /// Number of live entries currently retained on-chain.
-    pub total_live_entries: u64,
-    /// Total entries ever appended (lifetime).
-    pub total_appended: u64,
-    /// Total entries removed by retention purges (lifetime).
-    pub total_purged: u64,
-    /// Number of live entries whose timestamp falls within `[from_ts, to_ts]`.
-    pub window_entries: u64,
-    /// Breakdown of windowed entries by `LogEventKind` discriminant.
-    pub window_counts_by_kind: Map<u32, u64>,
-    /// Number of `LogEventKind::SecurityEvent` entries in the window.
-    pub security_event_count: u64,
-    /// Number of distinct actors observed in the window.
-    pub unique_actors: u32,
-    /// Number of distinct action symbols observed in the window.
-    pub unique_actions: u32,
-    /// Whether the live log passed hash-chain integrity verification.
-    pub integrity_valid: bool,
-    /// First tampered sequence number detected during report generation, if any.
-    pub tampered_seq: Option<u64>,
-    /// Current recorded chain tip hash for off-chain anchoring.
-    pub chain_tip: BytesN<32>,
+pub enum AccessDecision {
+    /// The actor was granted a role.
+    RoleGranted = 0,
+    /// A role was revoked from the actor.
+    RoleRevoked = 1,
+    /// The actor was permitted to perform the requested operation.
+    Allowed = 2,
+    /// The actor was denied the requested operation.
+    Denied = 3,
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +500,144 @@ pub fn append(
 }
 
 // ---------------------------------------------------------------------------
-// Read & query API
+// Integrity / reconciliation audit helpers
+// ---------------------------------------------------------------------------
+
+/// Append an integrity-related audit entry (checksum, hash verification,
+/// recovery). `action` should be a short tag such as `chk_ok`, `chk_fail`,
+/// `hash_ok`, `hash_bad`, `recovered`, or `rec_fail`.
+pub fn append_integrity_event(
+    env: &Env,
+    action: Symbol,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+    note: String,
+) -> u64 {
+    append(
+        env,
+        LogEventKind::IntegrityEvent,
+        action,
+        actor,
+        invoice_id,
+        data_hash,
+        note,
+    )
+}
+
+/// Append a reconciliation-related audit entry (mismatch detection,
+/// auto-correction, manual resolution). `action` should be a short tag such as
+/// `rec_ok`, `mismatch`, `corrected`, or `corr_fail`.
+pub fn append_reconciliation_event(
+    env: &Env,
+    action: Symbol,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+    note: String,
+) -> u64 {
+    append(
+        env,
+        LogEventKind::ReconciliationEvent,
+        action,
+        actor,
+        invoice_id,
+        data_hash,
+        note,
+    )
+}
+
+/// Convenience helper: record a successful integrity verification for an
+/// invoice, binding the verified payload hash into the audit trail.
+pub fn record_integrity_verified(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: BytesN<32>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("chk_ok"),
+        actor,
+        invoice_id,
+        Some(data_hash),
+        String::from_str(env, "integrity verified"),
+    )
+}
+
+/// Convenience helper: record a failed integrity verification.
+pub fn record_integrity_failure(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("chk_fail"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "integrity check failed"),
+    )
+}
+
+/// Convenience helper: record a safe recovery action taken after an integrity
+/// failure.
+pub fn record_integrity_recovery(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("recovered"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "integrity recovery applied"),
+    )
+}
+
+/// Convenience helper: record a reconciliation mismatch detected for an
+/// invoice.
+pub fn record_reconciliation_mismatch(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_reconciliation_event(
+        env,
+        symbol_short!("mismatch"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "reconciliation mismatch"),
+    )
+}
+
+/// Convenience helper: record an auto-correction applied during
+/// reconciliation.
+pub fn record_reconciliation_correction(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_reconciliation_event(
+        env,
+        symbol_short!("corrected"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "reconciliation auto-correction"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Read API
 // ---------------------------------------------------------------------------
 
 /// Retrieve a single log entry by its sequence number.
@@ -1023,610 +1073,24 @@ fn emit_reader_removed(env: &Env, admin: &Address, reader: &Address) {
     );
 }
 
-fn emit_tamper_detected(env: &Env, seq: u64, reason: TamperReason) {
-    env.events().publish(
-        (symbol_short!("al"), symbol_short!("tamper")),
-        (seq, reason as u32),
-    );
-}
-
-fn emit_report_generated(
+fn emit_access_decision(
     env: &Env,
-    from_ts: u64,
-    to_ts: u64,
-    window_entries: u64,
-    integrity_valid: bool,
+    seq: u64,
+    actor: &Address,
+    target: &Address,
+    role: &Symbol,
+    permission: &Symbol,
+    decision: AccessDecision,
 ) {
     env.events().publish(
-        (symbol_short!("al"), symbol_short!("report")),
-        (from_ts, to_ts, window_entries, integrity_valid),
+        (symbol_short!("al"), symbol_short!("ac_dec")),
+        (
+            seq,
+            actor.clone(),
+            target.clone(),
+            role.clone(),
+            permission.clone(),
+            decision as u32,
+        ),
     );
-}
-
-// ---------------------------------------------------------------------------
-// Tests (Issue #1339: 8 comprehensive security audit logging tests)
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{SplitContract, SplitContractClient};
-    use soroban_sdk::{
-        testutils::{Address as _, Events as _, Ledger},
-        token::StellarAssetClient,
-        Address, BytesN, Env, String,
-    };
-
-    fn setup_audit() -> (Env, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let contract_id = env.register(SplitContract, ());
-        let token_admin = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(token_admin.clone())
-            .address();
-        StellarAssetClient::new(&env, &token_id).mint(&token_admin, &1_000_000_000);
-
-        let admin = Address::generate(&env);
-        let treasury = Address::generate(&env);
-        let c = SplitContractClient::new(&env, &contract_id);
-        c.initialize(
-            &admin, &0_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
-        );
-        env.ledger().set_timestamp(1_000);
-        env.ledger().set_sequence_number(10);
-
-        (env, contract_id, admin)
-    }
-
-    /// Test 1: Event logging records complete metadata, assigns monotonic sequence
-    /// numbers, persists data hashes, supports range/pagination queries, and emits events.
-    #[test]
-    fn test_1339_event_logging_and_retrieval() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        let payload_hash = BytesN::from_array(&env, &[0xAB; 32]);
-        let seq1 = c.log_audit_event(
-            &admin,
-            &LogEventKind::AdminAction,
-            &symbol_short!("pause"),
-            &0,
-            &Some(payload_hash.clone()),
-            &String::from_str(&env, "maintenance pause"),
-        );
-        assert_eq!(seq1, 1);
-
-        env.ledger().set_timestamp(1_500);
-        env.ledger().set_sequence_number(15);
-        let seq2 = c.log_audit_event(
-            &admin,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("anom_pay"),
-            &42,
-            &None,
-            &String::from_str(&env, "velocity spike"),
-        );
-        assert_eq!(seq2, 2);
-
-        env.ledger().set_timestamp(2_000);
-        let seq3 = c.log_audit_event(
-            &admin,
-            &LogEventKind::Payment,
-            &symbol_short!("pay"),
-            &42,
-            &None,
-            &String::from_str(&env, "invoice funded"),
-        );
-        assert_eq!(seq3, 3);
-
-        // Verify entry fields and metadata.
-        let e1 = c
-            .get_audit_entry(&admin, &1)
-            .expect("entry 1 must be stored");
-        assert_eq!(e1.seq, 1);
-        assert_eq!(e1.kind, LogEventKind::AdminAction);
-        assert_eq!(e1.action, symbol_short!("pause"));
-        assert_eq!(e1.actor, admin);
-        assert_eq!(e1.invoice_id, 0);
-        assert_eq!(e1.timestamp, 1_000);
-        assert_eq!(e1.ledger, 10);
-        assert_eq!(e1.data_hash, Some(payload_hash));
-        assert_eq!(e1.note, String::from_str(&env, "maintenance pause"));
-
-        // Verify pagination and timestamp window queries.
-        let page = c.get_audit_entries(&admin, &1, &2);
-        assert_eq!(page.len(), 2);
-        assert_eq!(page.get(0).expect("first").seq, 1);
-        assert_eq!(page.get(1).expect("second").seq, 2);
-
-        let window = c.get_audit_entries_in_range(&admin, &1_200, &2_000, &10);
-        assert_eq!(window.len(), 2);
-        assert_eq!(window.get(0).expect("first in window").seq, 2);
-        assert_eq!(window.get(1).expect("second in window").seq, 3);
-
-        // Verify aggregate stats and per-kind counts.
-        let stats = c.get_audit_stats();
-        assert_eq!(stats.total_appended, 3);
-        assert_eq!(stats.total_purged, 0);
-        assert_eq!(
-            stats.counts_by_kind.get(LogEventKind::SecurityEvent as u32),
-            Some(1)
-        );
-        assert!(!env.events().all().events().is_empty());
-    }
-
-    /// Test 2: Reader and auditor access controls enforce least privilege.
-    #[test]
-    fn test_1339_access_control_and_reader_management() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        let reader = Address::generate(&env);
-        let auditor = Address::generate(&env);
-        let outsider = Address::generate(&env);
-
-        // Outsider cannot log events.
-        assert!(c
-            .try_log_audit_event(
-                &outsider,
-                &LogEventKind::SecurityEvent,
-                &symbol_short!("spoof"),
-                &0,
-                &None,
-                &String::from_str(&env, "unauthorized"),
-            )
-            .is_err());
-
-        // Registered security auditor can log events.
-        c.add_security_auditor(&auditor);
-        let seq = c.log_audit_event(
-            &auditor,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("sec_chk"),
-            &7,
-            &None,
-            &String::from_str(&env, "auditor note"),
-        );
-        assert_eq!(seq, 1);
-
-        // Outsider cannot read entries or generate reports.
-        assert!(c.try_get_audit_entry(&outsider, &1).is_err());
-        assert!(c
-            .try_generate_security_audit_report(&outsider, &0, &5_000)
-            .is_err());
-
-        // Admin adds reader (idempotently); reader can now read and generate reports.
-        c.add_audit_reader(&reader);
-        c.add_audit_reader(&reader);
-        assert_eq!(c.get_audit_readers().len(), 1);
-        assert!(c.get_audit_entry(&reader, &1).is_some());
-        let report = c.generate_security_audit_report(&reader, &0, &5_000);
-        assert_eq!(report.window_entries, 1);
-
-        // Removing reader revokes read access; removing again fails.
-        c.remove_audit_reader(&reader);
-        assert!(c.get_audit_readers().is_empty());
-        assert!(c.try_get_audit_entry(&reader, &1).is_err());
-        assert!(c.try_remove_audit_reader(&reader).is_err());
-    }
-
-    /// Test 3: Action tracking accurately aggregates per-action metrics,
-    /// per-actor activity, and filtered log queries across actors and kinds.
-    #[test]
-    fn test_1339_action_tracking_accuracy() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        let auditor = Address::generate(&env);
-        c.add_security_auditor(&auditor);
-
-        env.ledger().set_timestamp(1_000);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::AdminAction,
-            &symbol_short!("set_fee"),
-            &0,
-            &None,
-            &String::from_str(&env, "fee 50bps"),
-        );
-
-        env.ledger().set_timestamp(2_000);
-        c.log_audit_event(
-            &auditor,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("alert"),
-            &10,
-            &None,
-            &String::from_str(&env, "first alert"),
-        );
-
-        env.ledger().set_timestamp(3_000);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("alert"),
-            &10,
-            &None,
-            &String::from_str(&env, "escalated alert"),
-        );
-
-        // Verify per-action metrics.
-        let alert_metrics = c
-            .get_audit_action_metrics(&admin, &symbol_short!("alert"))
-            .expect("alert metrics should exist");
-        assert_eq!(alert_metrics.action, symbol_short!("alert"));
-        assert_eq!(alert_metrics.count, 2);
-        assert_eq!(alert_metrics.first_timestamp, 2_000);
-        assert_eq!(alert_metrics.last_timestamp, 3_000);
-        assert_eq!(alert_metrics.last_actor, admin);
-        assert_eq!(alert_metrics.last_seq, 3);
-        assert!(c
-            .get_audit_action_metrics(&admin, &symbol_short!("missing"))
-            .is_none());
-
-        // Verify per-actor activity tracking.
-        let admin_activity = c
-            .get_audit_actor_activity(&admin, &admin)
-            .expect("admin activity should exist");
-        assert_eq!(admin_activity.total_actions, 2);
-        assert_eq!(admin_activity.last_action, symbol_short!("alert"));
-        assert_eq!(admin_activity.last_timestamp, 3_000);
-        assert_eq!(admin_activity.last_seq, 3);
-        assert_eq!(
-            admin_activity
-                .counts_by_kind
-                .get(LogEventKind::AdminAction as u32),
-            Some(1)
-        );
-        assert_eq!(
-            admin_activity
-                .counts_by_kind
-                .get(LogEventKind::SecurityEvent as u32),
-            Some(1)
-        );
-
-        let auditor_activity = c
-            .get_audit_actor_activity(&admin, &auditor)
-            .expect("auditor activity should exist");
-        assert_eq!(auditor_activity.total_actions, 1);
-        assert_eq!(auditor_activity.last_seq, 2);
-
-        // Verify filtered queries by actor, action, kind, and invoice.
-        assert_eq!(c.get_audit_entries_by_actor(&admin, &admin, &10).len(), 2);
-        assert_eq!(
-            c.get_audit_entries_by_action(&admin, &symbol_short!("alert"), &10)
-                .len(),
-            2
-        );
-        assert_eq!(
-            c.get_audit_entries_by_kind(&admin, &LogEventKind::SecurityEvent, &10)
-                .len(),
-            2
-        );
-        let invoice_entries = env.as_contract(&contract_id, || entries_by_invoice(&env, 10, 10));
-        assert_eq!(invoice_entries.len(), 2);
-    }
-
-    /// Test 4: Hash-chain links and integrity verification succeed on an
-    /// untampered empty and populated audit log.
-    #[test]
-    fn test_1339_hash_chain_integrity_on_valid_log() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        // Empty log is valid with all-zero genesis tip.
-        let empty_report = c.verify_audit_log_integrity();
-        assert!(empty_report.valid);
-        assert_eq!(empty_report.checked_entries, 0);
-        assert_eq!(empty_report.first_invalid_seq, None);
-        assert_eq!(empty_report.reason, TamperReason::None);
-        assert_eq!(empty_report.tip_hash, genesis_hash(&env));
-        assert!(!c.verify_audit_entry(&1));
-
-        // Append three entries and confirm unbroken SHA-256 chain linkage.
-        for i in 1..=3u64 {
-            env.ledger().set_timestamp(1_000 + i * 100);
-            c.log_audit_event(
-                &admin,
-                &LogEventKind::InvoiceLifecycle,
-                &symbol_short!("st_chg"),
-                &i,
-                &None,
-                &String::from_str(&env, "transition"),
-            );
-        }
-
-        let e1 = c.get_audit_entry(&admin, &1).expect("entry 1");
-        let e2 = c.get_audit_entry(&admin, &2).expect("entry 2");
-        let e3 = c.get_audit_entry(&admin, &3).expect("entry 3");
-
-        assert_eq!(e1.prev_hash, genesis_hash(&env));
-        assert_eq!(e2.prev_hash, e1.entry_hash);
-        assert_eq!(e3.prev_hash, e2.entry_hash);
-        assert_eq!(c.get_audit_chain_tip(), e3.entry_hash);
-        assert_ne!(e1.entry_hash, e2.entry_hash);
-
-        assert!(c.verify_audit_entry(&1));
-        assert!(c.verify_audit_entry(&2));
-        assert!(c.verify_audit_entry(&3));
-
-        let report = c.verify_audit_log_integrity();
-        assert!(report.valid);
-        assert_eq!(report.checked_entries, 3);
-        assert_eq!(report.first_invalid_seq, None);
-        assert_eq!(report.reason, TamperReason::None);
-        assert_eq!(report.tip_hash, e3.entry_hash);
-    }
-
-    /// Test 5: Tamper detection catches modified entry fields (`HashMismatch`),
-    /// forged entry hashes (`ChainLinkBroken`), and tip mismatches (`TipHashMismatch`).
-    #[test]
-    fn test_1339_tamper_detection_modified_entry_and_forged_hash() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        for i in 1..=3u64 {
-            c.log_audit_event(
-                &admin,
-                &LogEventKind::AdminAction,
-                &symbol_short!("cfg_upd"),
-                &i,
-                &None,
-                &String::from_str(&env, "original"),
-            );
-        }
-
-        // Case A: Mutate entry 2's note in storage without touching hashes -> HashMismatch.
-        env.as_contract(&contract_id, || {
-            let mut tampered = get_entry(&env, 2).expect("entry 2 exists");
-            tampered.note = String::from_str(&env, "tampered note");
-            env.storage().persistent().set(&entry_key(2), &tampered);
-        });
-        assert!(!c.verify_audit_entry(&2));
-        let r_hash = c.verify_audit_log_integrity();
-        assert!(!r_hash.valid);
-        assert_eq!(r_hash.first_invalid_seq, Some(2));
-        assert_eq!(r_hash.reason, TamperReason::HashMismatch);
-
-        // Case B: Attacker recomputes entry 2's entry_hash to hide the edit ->
-        // entry 3's prev_hash no longer matches -> ChainLinkBroken at seq 3.
-        env.as_contract(&contract_id, || {
-            let mut forged = get_entry(&env, 2).expect("entry 2 exists");
-            forged.entry_hash = compute_entry_hash(&env, &forged);
-            env.storage().persistent().set(&entry_key(2), &forged);
-        });
-        assert!(!c.verify_audit_entry(&3));
-        let r_link = c.verify_audit_log_integrity();
-        assert!(!r_link.valid);
-        assert_eq!(r_link.first_invalid_seq, Some(3));
-        assert_eq!(r_link.reason, TamperReason::ChainLinkBroken);
-
-        // Case C: Attacker rewrites chain tip to a bogus hash on an otherwise valid log.
-        let (env2, cid2, admin2) = setup_audit();
-        let c2 = SplitContractClient::new(&env2, &cid2);
-        c2.log_audit_event(
-            &admin2,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("login"),
-            &0,
-            &None,
-            &String::from_str(&env2, "ok"),
-        );
-        env2.as_contract(&cid2, || {
-            set_chain_tip(&env2, &BytesN::from_array(&env2, &[0xFF; 32]));
-        });
-        assert!(!c2.verify_audit_entry(&1));
-        let r_tip = c2.verify_audit_log_integrity();
-        assert!(!r_tip.valid);
-        assert_eq!(r_tip.first_invalid_seq, Some(1));
-        assert_eq!(r_tip.reason, TamperReason::TipHashMismatch);
-    }
-
-    /// Test 6: Tamper detection catches deleted live entries (`MissingEntry`).
-    #[test]
-    fn test_1339_tamper_detection_missing_entry_gap() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        for i in 1..=3u64 {
-            c.log_audit_event(
-                &admin,
-                &LogEventKind::Payment,
-                &symbol_short!("pay"),
-                &i,
-                &None,
-                &String::from_str(&env, "payment"),
-            );
-        }
-
-        // Remove live entry 2 directly from persistent storage.
-        env.as_contract(&contract_id, || {
-            env.storage().persistent().remove(&entry_key(2));
-        });
-
-        assert!(!c.verify_audit_entry(&2));
-        assert!(!c.verify_audit_entry(&3));
-
-        let report = c.verify_audit_log_integrity();
-        assert!(!report.valid);
-        assert_eq!(report.checked_entries, 1);
-        assert_eq!(report.first_invalid_seq, Some(2));
-        assert_eq!(report.reason, TamperReason::MissingEntry);
-    }
-
-    /// Test 7: Retention configuration and expired-entry purges preserve
-    /// hash-chain integrity across partial and full sweeps.
-    #[test]
-    fn test_1339_retention_purge_preserves_chain_integrity() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        assert_eq!(c.get_audit_retention(), DEFAULT_RETENTION_SECS);
-        c.set_audit_retention(&500);
-        assert_eq!(c.get_audit_retention(), 500);
-
-        // Log entries at t=1000, t=1200, t=1700.
-        env.ledger().set_timestamp(1_000);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::AdminAction,
-            &symbol_short!("old_1"),
-            &0,
-            &None,
-            &String::from_str(&env, "first"),
-        );
-        env.ledger().set_timestamp(1_200);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::AdminAction,
-            &symbol_short!("old_2"),
-            &0,
-            &None,
-            &String::from_str(&env, "second"),
-        );
-        env.ledger().set_timestamp(1_700);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("recent"),
-            &0,
-            &None,
-            &String::from_str(&env, "third"),
-        );
-
-        // Advance to t=1800 -> cutoff = 1300; entries 1 and 2 expire, entry 3 remains.
-        env.ledger().set_timestamp(1_800);
-        let purged = c.purge_expired_audit_logs();
-        assert_eq!(purged, 2);
-        assert!(c.get_audit_entry(&admin, &1).is_none());
-        assert!(c.get_audit_entry(&admin, &2).is_none());
-        assert!(c.get_audit_entry(&admin, &3).is_some());
-
-        // Remaining entry 3 verifies cleanly against the updated head anchor.
-        assert!(c.verify_audit_entry(&3));
-        let partial = c.verify_audit_log_integrity();
-        assert!(partial.valid);
-        assert_eq!(partial.checked_entries, 1);
-        assert_eq!(partial.reason, TamperReason::None);
-
-        // Advance past entry 3 and purge everything; then append entry 4 and re-verify.
-        env.ledger().set_timestamp(3_000);
-        assert_eq!(c.purge_expired_audit_logs(), 1);
-        let empty_after_purge = c.verify_audit_log_integrity();
-        assert!(empty_after_purge.valid);
-        assert_eq!(empty_after_purge.checked_entries, 0);
-
-        let seq4 = c.log_audit_event(
-            &admin,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("post_prg"),
-            &0,
-            &None,
-            &String::from_str(&env, "after full purge"),
-        );
-        assert_eq!(seq4, 4);
-        assert!(c.verify_audit_entry(&4));
-        let post_report = c.verify_audit_log_integrity();
-        assert!(post_report.valid);
-        assert_eq!(post_report.checked_entries, 1);
-
-        let stats = c.get_audit_stats();
-        assert_eq!(stats.total_appended, 4);
-        assert_eq!(stats.total_purged, 3);
-    }
-
-    /// Test 8: Comprehensive audit reporting summarises windowed metrics,
-    /// kind breakdowns, unique actors/actions, and reflects tamper status.
-    #[test]
-    fn test_1339_comprehensive_audit_reporting() {
-        let (env, contract_id, admin) = setup_audit();
-        let c = SplitContractClient::new(&env, &contract_id);
-
-        let auditor = Address::generate(&env);
-        c.add_security_auditor(&auditor);
-
-        env.ledger().set_timestamp(1_000);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::AdminAction,
-            &symbol_short!("init_cfg"),
-            &0,
-            &None,
-            &String::from_str(&env, "outside window"),
-        );
-
-        env.ledger().set_timestamp(2_000);
-        c.log_audit_event(
-            &admin,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("auth_fl"),
-            &1,
-            &None,
-            &String::from_str(&env, "failed auth"),
-        );
-
-        env.ledger().set_timestamp(2_500);
-        c.log_audit_event(
-            &auditor,
-            &LogEventKind::SecurityEvent,
-            &symbol_short!("anom_tx"),
-            &2,
-            &None,
-            &String::from_str(&env, "anomaly"),
-        );
-
-        env.ledger().set_timestamp(3_000);
-        c.log_audit_event(
-            &auditor,
-            &LogEventKind::Payment,
-            &symbol_short!("pay"),
-            &2,
-            &None,
-            &String::from_str(&env, "payment ok"),
-        );
-
-        // Invalid range (from_ts > to_ts) is rejected.
-        assert!(c
-            .try_generate_security_audit_report(&admin, &3_000, &2_000)
-            .is_err());
-
-        // Windowed report over [2_000, 3_000] covers entries 2, 3, 4.
-        let report = c.generate_security_audit_report(&admin, &2_000, &3_000);
-        assert_eq!(report.from_ts, 2_000);
-        assert_eq!(report.to_ts, 3_000);
-        assert_eq!(report.total_live_entries, 4);
-        assert_eq!(report.total_appended, 4);
-        assert_eq!(report.total_purged, 0);
-        assert_eq!(report.window_entries, 3);
-        assert_eq!(report.security_event_count, 2);
-        assert_eq!(
-            report
-                .window_counts_by_kind
-                .get(LogEventKind::SecurityEvent as u32),
-            Some(2)
-        );
-        assert_eq!(
-            report
-                .window_counts_by_kind
-                .get(LogEventKind::Payment as u32),
-            Some(1)
-        );
-        assert_eq!(report.unique_actors, 2);
-        assert_eq!(report.unique_actions, 3);
-        assert!(report.integrity_valid);
-        assert_eq!(report.tampered_seq, None);
-        assert_eq!(report.chain_tip, c.get_audit_chain_tip());
-
-        // Tamper entry 3 and verify report flags integrity_valid = false and tampered_seq = Some(3).
-        env.as_contract(&contract_id, || {
-            let mut tampered = get_entry(&env, 3).expect("entry 3");
-            tampered.invoice_id = 999;
-            env.storage().persistent().set(&entry_key(3), &tampered);
-        });
-        let tampered_report = c.generate_security_audit_report(&admin, &2_000, &3_000);
-        assert!(!tampered_report.integrity_valid);
-        assert_eq!(tampered_report.tampered_seq, Some(3));
-    }
 }
