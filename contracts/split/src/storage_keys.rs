@@ -210,6 +210,32 @@ pub enum StorageKey {
     /// Bitmask of per-field dirty flags for the most recent incremental
     /// update, so a single flush can batch only the changed fields.
     DirtyFieldMask,
+
+    // --- Payment webhooks (issue #1329) ---
+    /// Monotonic counter for webhook registration ids.
+    WebhookCounter,
+    /// Global webhook delivery retry limit.
+    WebhookMaxRetries,
+    /// Webhook delivery retry backoff window (in ledgers).
+    WebhookRetryWindow,
+
+    // --- Payment fees (issue #1330) ---
+    /// Default platform fee configuration (issue #1330).
+    FeeConfig,
+    /// Monotonic counter for fee history entries.
+    FeeHistoryCounter,
+
+    // --- Payment reconciliation (issue #1331) ---
+    /// Monotonic counter for reconciliation report ids.
+    ReconciliationCounter,
+    /// Reconciliation mismatch tolerance threshold.
+    ReconciliationTolerance,
+
+    // --- Data integrity (issue #1337) ---
+    /// Monotonic counter for integrity snapshot ids.
+    IntegritySnapshotCounter,
+    /// Whether data integrity verification is enabled.
+    IntegrityEnabled,
 }
 
 // ---------------------------------------------------------------------------
@@ -587,6 +613,11 @@ mod tests {
             StorageKey::ProtocolFee, StorageKey::ReentrancyGuard,
             StorageKey::MinRecipients, StorageKey::StateVersion,
             StorageKey::DirtyFieldMask,
+            StorageKey::WebhookCounter, StorageKey::WebhookMaxRetries,
+            StorageKey::WebhookRetryWindow, StorageKey::FeeConfig,
+            StorageKey::FeeHistoryCounter, StorageKey::ReconciliationCounter,
+            StorageKey::ReconciliationTolerance,
+            StorageKey::IntegritySnapshotCounter, StorageKey::IntegrityEnabled,
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
