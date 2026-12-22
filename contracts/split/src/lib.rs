@@ -195,6 +195,10 @@ mod cooperative;
 mod input_sanitization;
 // Issue #1269: Encrypted-data envelope and key ring helpers.
 mod data_encryption;
+// Issue #1338: Authenticated encryption system (AES-256-GCM, ChaCha20-Poly1305, key management).
+pub mod encryption;
+#[cfg(test)]
+mod encryption_test;
 mod state_pruning;
 mod education_lockup;
 // Issue #1288: Query DSL, filtering and aggregation helpers.
@@ -18156,8 +18160,30 @@ fn enc_data_version_key(hash: &BytesN<32>) -> (Symbol, BytesN<32>) {
     (symbol_short!("enc_dv"), hash.clone())
 }
 
+fn enc_key_storage_key(version: u32) -> (Symbol, u32) {
+    (symbol_short!("enc_key"), version)
+}
+
+fn enc_nonce_key() -> Symbol {
+    symbol_short!("enc_non")
+}
+
 fn current_key_version(env: &Env) -> u32 {
-    1
+    env.storage()
+        .persistent()
+        .get(&enc_version_key())
+        .unwrap_or(0u32)
+}
+
+fn next_encryption_nonce(env: &Env) -> u64 {
+    let prev: u64 = env
+        .storage()
+        .persistent()
+        .get(&enc_nonce_key())
+        .unwrap_or(0u64);
+    let next = prev.checked_add(1).expect("encryption nonce overflow");
+    env.storage().persistent().set(&enc_nonce_key(), &next);
+    next
 }
 
 fn load_cache_metrics(env: &Env) -> types::CacheMetrics {
@@ -18174,18 +18200,42 @@ fn load_cache_metrics(env: &Env) -> types::CacheMetrics {
 fn save_cache_metrics(env: &Env, metrics: &types::CacheMetrics) {}
 
 fn load_encryption_key(env: &Env, version: u32) -> types::EncryptionKey {
-    types::EncryptionKey {
-        algorithm: types::EncryptionAlgorithm::Aes256Gcm,
-        version,
-        key_data: BytesN::from_array(env, &[0u8; 32]),
-        created_at: 0,
-        active: true,
-    }
+    env.storage()
+        .persistent()
+        .get(&enc_key_storage_key(version))
+        .expect("encryption key not found")
 }
 
-fn save_encryption_key(env: &Env, key: &types::EncryptionKey) {}
+fn save_encryption_key(env: &Env, key: &types::EncryptionKey) {
+    env.storage()
+        .persistent()
+        .set(&enc_key_storage_key(key.version), key);
+}
 
-fn append_encryption_audit(env: &Env, action: Symbol, caller: &Address, version: u32, hash: &BytesN<32>) {}
+fn append_encryption_audit(
+    env: &Env,
+    action: Symbol,
+    caller: &Address,
+    version: u32,
+    hash: &BytesN<32>,
+) {
+    let mut entries: Vec<types::EncryptionAuditEntry> = env
+        .storage()
+        .persistent()
+        .get(&enc_audit_key())
+        .unwrap_or_else(|| Vec::new(env));
+    if entries.len() >= encryption::MAX_AUDIT_ENTRIES {
+        entries.pop_front();
+    }
+    entries.push_back(types::EncryptionAuditEntry {
+        action,
+        actor: caller.clone(),
+        key_version: version,
+        timestamp: env.ledger().timestamp(),
+        data_hash: hash.clone(),
+    });
+    env.storage().persistent().set(&enc_audit_key(), &entries);
+}
 
 fn append_rbac_audit(env: &Env, action: Symbol, caller: &Address, user: &Address, role: &types::Role, context: Option<types::Permission>, success: bool) {
     // Convert Option<Permission> to OptionalPermission
@@ -20642,7 +20692,7 @@ impl SplitContract {
     }
 
     // -----------------------------------------------------------------------
-    // Issue #1012: Encryption
+    // Issues #1012 / #1338: Authenticated Encryption System
     // -----------------------------------------------------------------------
 
     /// Issue #1332: grant a role to an address (access control system).
@@ -20744,6 +20794,11 @@ impl SplitContract {
 
         assert!(current_key_version(&env) == 0, "encryption key already set");
 
+        let mut raw = key_data.to_array();
+        let valid_key = encryption::validate_key_material(&raw).is_ok();
+        encryption::zeroize(&mut raw);
+        assert!(valid_key, "weak encryption key");
+
         let version = 1u32;
         let key = EncryptionKey {
             algorithm,
@@ -20755,20 +20810,20 @@ impl SplitContract {
         save_encryption_key(&env, &key);
         env.storage().persistent().set(&enc_version_key(), &version);
 
-        let dummy_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let key_fp = encryption::key_fingerprint(&env, &key);
         append_encryption_audit(
             &env,
             symbol_short!("set_key"),
-            &env.current_contract_address(),
+            &admin,
             version,
-            &dummy_hash,
+            &key_fp,
         );
 
-        events::encryption_key_set(&env, version, &key.algorithm, &env.current_contract_address());
+        events::encryption_key_set(&env, version, &key.algorithm, &admin);
     }
 
-    /// Rotate the encryption key. The old key is deactivated and a new version
-    /// is created. Requires admin auth.
+    /// Rotate the encryption key. The old key is deactivated (decrypt-only)
+    /// and a new version is activated. Requires admin auth.
     pub fn rotate_encryption_key(
         env: Env,
         admin: Address,
@@ -20783,13 +20838,18 @@ impl SplitContract {
         let old_version = current_key_version(&env);
         assert!(old_version > 0, "no encryption key set");
 
-        // Deactivate old key.
+        let mut raw = key_data.to_array();
+        let valid_key = encryption::validate_key_material(&raw).is_ok();
+        encryption::zeroize(&mut raw);
+        assert!(valid_key, "weak encryption key");
+
+        // Retire old key so it remains usable for decrypting historical data only.
         let mut old_key = load_encryption_key(&env, old_version);
         old_key.active = false;
         save_encryption_key(&env, &old_key);
 
-        // Create new key.
-        let new_version = old_version + 1;
+        // Activate new key version.
+        let new_version = old_version.checked_add(1).expect("key version overflow");
         let key = EncryptionKey {
             algorithm,
             version: new_version,
@@ -20802,20 +20862,20 @@ impl SplitContract {
             .persistent()
             .set(&enc_version_key(), &new_version);
 
-        let dummy_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let key_fp = encryption::key_fingerprint(&env, &key);
         append_encryption_audit(
             &env,
             symbol_short!("rotate"),
-            &env.current_contract_address(),
+            &admin,
             new_version,
-            &dummy_hash,
+            &key_fp,
         );
 
-        events::encryption_key_set(&env, new_version, &key.algorithm, &env.current_contract_address());
+        events::encryption_key_set(&env, new_version, &key.algorithm, &admin);
     }
 
-    /// Encrypt data using the current active key. Returns the encrypted bytes.
-    /// The caller is recorded in the audit trail.
+    /// Encrypt sensitive data using the current active key's AEAD algorithm
+    /// (`AES-256-GCM` or `ChaCha20-Poly1305`). Returns `nonce (12) || ciphertext || tag (16)`.
     pub fn encrypt_data(
         env: Env,
         caller: Address,
@@ -20829,8 +20889,11 @@ impl SplitContract {
         let key = load_encryption_key(&env, version);
         assert!(key.active, "encryption key not active");
 
-        // Stub implementation - Soroban SDK limitations prevent Vec<u8> operations
-        let hash: BytesN<32> = env.crypto().sha256(&data).into();
+        let nonce_counter = next_encryption_nonce(&env);
+        let encrypted = encryption::encrypt_bytes(&env, &key, nonce_counter, &data)
+            .expect("encryption failed");
+
+        let hash: BytesN<32> = env.crypto().sha256(&encrypted).into();
         env.storage()
             .persistent()
             .set(&enc_data_version_key(&hash), &version);
@@ -20844,11 +20907,11 @@ impl SplitContract {
         );
 
         events::data_encrypted(&env, version, &hash, &caller);
-        data  // Return data as-is (stub)
+        encrypted
     }
 
-    /// Decrypt data using the stored key for the given version. Returns the
-    /// decrypted bytes. The caller is recorded in the audit trail.
+    /// Authenticate and decrypt an envelope (`nonce || ciphertext || tag`)
+    /// using the stored key for `key_version` (active or retired).
     pub fn decrypt_data(
         env: Env,
         caller: Address,
@@ -20857,10 +20920,15 @@ impl SplitContract {
     ) -> Bytes {
         caller.require_auth();
 
-        let key = load_encryption_key(&env, key_version);
-        assert!(key_version <= current_key_version(&env), "invalid key version");
+        assert!(
+            key_version > 0 && key_version <= current_key_version(&env),
+            "invalid key version"
+        );
 
-        // Stub implementation - Soroban SDK limitations prevent Vec<u8> operations
+        let key = load_encryption_key(&env, key_version);
+        let plaintext = encryption::decrypt_bytes(&env, &key, &encrypted_data)
+            .expect("decryption failed");
+
         let hash: BytesN<32> = env.crypto().sha256(&encrypted_data).into();
         append_encryption_audit(
             &env,
@@ -20871,35 +20939,41 @@ impl SplitContract {
         );
 
         events::data_decrypted(&env, key_version, &hash, &caller);
-        encrypted_data  // Return data as-is (stub)
+        plaintext
     }
 
-    /// Validate that a piece of data was encrypted with a specific key version
-    /// by re-decrypting and comparing the hash. Returns the validation result.
+    /// Validate that an encrypted envelope was registered under `key_version`,
+    /// passes AEAD tag verification, and belongs to an active key.
     pub fn validate_encryption(
         env: Env,
         data: Bytes,
         key_version: u32,
     ) -> EncryptionValidation {
-        assert!(key_version <= current_key_version(&env), "invalid key version");
+        assert!(
+            key_version > 0 && key_version <= current_key_version(&env),
+            "invalid key version"
+        );
 
         let key = load_encryption_key(&env, key_version);
         let data_hash: BytesN<32> = env.crypto().sha256(&data).into();
 
-        // Check that the data hash is registered.
+        // Check that the ciphertext hash is registered for this version.
         let stored_version: u32 = env
             .storage()
             .persistent()
             .get(&enc_data_version_key(&data_hash))
             .unwrap_or(0u32);
 
-        let valid = stored_version == key_version && key.active;
-        let error = if valid {
-            Symbol::new(&env, "ok")
-        } else if !key.active {
-            Symbol::new(&env, "key_inactive")
+        let tag_valid = encryption::verify_envelope(&key, &data);
+
+        let (valid, error) = if !key.active {
+            (false, Symbol::new(&env, "key_inactive"))
+        } else if stored_version != key_version {
+            (false, Symbol::new(&env, "hash_mismatch"))
+        } else if !tag_valid {
+            (false, Symbol::new(&env, "auth_failed"))
         } else {
-            Symbol::new(&env, "hash_mismatch")
+            (true, Symbol::new(&env, "ok"))
         };
 
         let result = EncryptionValidation {
@@ -20909,7 +20983,6 @@ impl SplitContract {
             error,
         };
 
-        let dummy_hash = BytesN::from_array(&env, &[0u8; 32]);
         append_encryption_audit(
             &env,
             symbol_short!("validate"),

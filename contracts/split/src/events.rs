@@ -2683,13 +2683,45 @@ pub fn query_executed(env: &Env, index_type: &Symbol, result_count: u32) {}
 
 pub fn query_index_created(env: &Env, index_type: &Symbol) {}
 
-pub fn encryption_key_set(env: &Env, version: u32, algorithm: &EncryptionAlgorithm, caller: &Address) {}
+/// Issues #1012 / #1338: Emitted when an encryption key is set or rotated.
+/// Topics: (split, enc_kset, version)
+/// Data: (algorithm, caller) — never emits raw key bytes.
+pub fn encryption_key_set(env: &Env, version: u32, algorithm: &EncryptionAlgorithm, caller: &Address) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("enc_kset"), version),
+        (algorithm.clone(), caller.clone()),
+    );
+}
 
-pub fn data_encrypted(env: &Env, version: u32, hash: &BytesN<32>, caller: &Address) {}
+/// Issues #1012 / #1338: Emitted when data is encrypted.
+/// Topics: (split, enc_enc, version)
+/// Data: (ciphertext_hash, caller) — never emits plaintext.
+pub fn data_encrypted(env: &Env, version: u32, hash: &BytesN<32>, caller: &Address) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("enc_enc"), version),
+        (hash.clone(), caller.clone()),
+    );
+}
 
-pub fn data_decrypted(env: &Env, version: u32, hash: &BytesN<32>, caller: &Address) {}
+/// Issues #1012 / #1338: Emitted when data is decrypted.
+/// Topics: (split, enc_dec, version)
+/// Data: (ciphertext_hash, caller) — never emits plaintext.
+pub fn data_decrypted(env: &Env, version: u32, hash: &BytesN<32>, caller: &Address) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("enc_dec"), version),
+        (hash.clone(), caller.clone()),
+    );
+}
 
-pub fn encryption_validated(env: &Env, version: u32, valid: bool) {}
+/// Issues #1012 / #1338: Emitted when encrypted data integrity is validated.
+/// Topics: (split, enc_val, version)
+/// Data: valid
+pub fn encryption_validated(env: &Env, version: u32, valid: bool) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("enc_val"), version),
+        valid,
+    );
+}
 
 pub fn role_assigned(env: &Env, user: &Address, role: &Role, assigner: &Address) {}
 
