@@ -2827,3 +2827,68 @@ pub fn cache_set(env: &Env, key: &Symbol, value_size: u64) {}
 pub fn cache_invalidated(env: &Env, key: &Symbol) {}
 
 pub fn cache_warmed(env: &Env, count: u32) {}
+
+// ---------------------------------------------------------------------------
+// Issue #1293: Governance and voting events
+// ---------------------------------------------------------------------------
+
+/// Issue #1293: Emitted when a governance proposal is created.
+/// Topics: (split, prop_crt, proposal_id)
+/// Data: (proposer, title, voting_ends_at, event_seq)
+pub fn proposal_created(
+    env: &Env,
+    proposal_id: u64,
+    proposer: &Address,
+    title: &String,
+    voting_ends_at: u64,
+) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("prop_crt"), proposal_id),
+        (proposer.clone(), title.clone(), voting_ends_at, event_seq),
+    );
+}
+
+/// Issue #1293: Emitted when a vote is cast on a governance proposal.
+/// Topics: (split, vote_cast, proposal_id)
+/// Data: (voter, support, weight, event_seq)
+pub fn vote_cast(
+    env: &Env,
+    proposal_id: u64,
+    voter: &Address,
+    support: bool,
+    weight: i128,
+) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("vote_cast"), proposal_id),
+        (voter.clone(), support, weight, event_seq),
+    );
+}
+
+/// Issue #1293: Emitted when a governance proposal's status changes.
+/// Topics: (split, prop_sts, proposal_id)
+/// Data: (old_status, new_status, event_seq)
+pub fn proposal_status_changed(
+    env: &Env,
+    proposal_id: u64,
+    old_status: &Symbol,
+    new_status: &Symbol,
+) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("prop_sts"), proposal_id),
+        (old_status.clone(), new_status.clone(), event_seq),
+    );
+}
+
+/// Issue #1293: Emitted when a governance proposal is executed.
+/// Topics: (split, prop_exec, proposal_id)
+/// Data: (executor, event_seq)
+pub fn proposal_executed(env: &Env, proposal_id: u64, executor: &Address) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("prop_exec"), proposal_id),
+        (executor.clone(), event_seq),
+    );
+}

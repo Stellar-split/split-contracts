@@ -2508,6 +2508,80 @@ pub struct ReversibleOp {
     pub undone_at: Option<u64>,
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1320: Invoice notification types
+// ---------------------------------------------------------------------------
+
+/// Issue #1320: Invoice lifecycle events that can trigger a notification.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvoiceNotificationEventKind {
+    /// The invoice was created.
+    InvoiceCreated,
+    /// A payment was applied to the invoice.
+    PaymentReceived,
+    /// The invoice reached its funding target.
+    InvoiceFunded,
+    /// Funds were released to recipients.
+    InvoiceReleased,
+    /// The invoice was refunded.
+    InvoiceRefunded,
+    /// The invoice was cancelled.
+    InvoiceCancelled,
+    /// The invoice passed its deadline without being funded.
+    InvoiceExpired,
+    /// A dispute was raised against the invoice.
+    DisputeRaised,
+}
+
+/// Issue #1320: A reusable notification template keyed by event kind.
+///
+/// `subject` and `body` are format strings; the `{invoice_id}`, `{amount}`
+/// and `{status}` placeholders are substituted at dispatch time.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct NotificationTemplate {
+    pub id: u64,
+    pub event_kind: InvoiceNotificationEventKind,
+    pub subject: String,
+    pub body: String,
+    pub active: bool,
+    pub created_at: u64,
+}
+
+/// Issue #1320: Delivery state of a dispatched notification.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeliveryStatus {
+    /// Queued but not yet dispatched.
+    Pending,
+    /// Handed off to the notification channel.
+    Sent,
+    /// Confirmed delivered to the recipient.
+    Delivered,
+    /// Delivery failed after all retries.
+    Failed,
+}
+
+/// Issue #1320: On-chain record of one notification dispatched for an
+/// invoice event, including its delivery tracking state.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct InvoiceNotificationRecord {
+    pub id: u64,
+    pub invoice_id: u64,
+    pub event_kind: InvoiceNotificationEventKind,
+    pub recipient: Address,
+    /// Template used to render this notification, if any.
+    pub template_id: Option<u64>,
+    pub subject: String,
+    pub body: String,
+    pub status: DeliveryStatus,
+    pub attempts: u32,
+    pub created_at: u64,
+    pub delivered_at: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::InvoiceStatus;

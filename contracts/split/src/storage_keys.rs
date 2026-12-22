@@ -211,43 +211,31 @@ pub enum StorageKey {
     /// update, so a single flush can batch only the changed fields.
     DirtyFieldMask,
 
-    // --- Access control (issue #1332) ---
-    /// Role assignment map: Address → Role (RBAC).
-    RoleAssignments,
-    /// Audit log of access-control decisions (bounded ring buffer).
-    AccessAuditLog,
-    /// Monotonic sequence number for access-control audit entries.
-    AccessAuditSeq,
-    /// Global switch enabling/disabling access-control enforcement.
-    AccessControlEnabled,
+    // --- Payment webhooks (issue #1329) ---
+    /// Monotonic counter for webhook registration ids.
+    WebhookCounter,
+    /// Global webhook delivery retry limit.
+    WebhookMaxRetries,
+    /// Webhook delivery retry backoff window (in ledgers).
+    WebhookRetryWindow,
 
-    // --- Rate limiting (issue #1334) ---
-    /// Rate-limit rule table (per-operation limits and windows).
-    RateLimitRules,
-    /// Global rate-limit configuration (enabled flag, defaults).
-    RateLimitConfig,
-    /// Aggregate rate-limit analytics counters.
-    RateLimitAnalytics,
-    /// Operational overrides / emergency throttling state.
-    RateLimitOpsState,
-    /// Addresses exempt from rate limiting.
-    RateLimitExceptions,
+    // --- Payment fees (issue #1330) ---
+    /// Default platform fee configuration (issue #1330).
+    FeeConfig,
+    /// Monotonic counter for fee history entries.
+    FeeHistoryCounter,
 
-    // --- State validation (issue #1335) ---
-    /// Log of state-validation failures and invariant breaches.
-    StateValidationLog,
-    /// Recovery state / checkpoint used to restore invariants.
-    StateRecoveryState,
-    /// Monotonic counter for state-validation log entries.
-    StateValidationSeq,
+    // --- Payment reconciliation (issue #1331) ---
+    /// Monotonic counter for reconciliation report ids.
+    ReconciliationCounter,
+    /// Reconciliation mismatch tolerance threshold.
+    ReconciliationTolerance,
 
-    // --- Transaction validation (issue #1336) ---
-    /// Transaction-level validation configuration.
-    TxValidationConfig,
-    /// Log of transaction validation outcomes.
-    TxValidationLog,
-    /// Monotonic counter for transaction validation log entries.
-    TxValidationSeq,
+    // --- Data integrity (issue #1337) ---
+    /// Monotonic counter for integrity snapshot ids.
+    IntegritySnapshotCounter,
+    /// Whether data integrity verification is enabled.
+    IntegrityEnabled,
 }
 
 // ---------------------------------------------------------------------------
@@ -316,12 +304,21 @@ pub enum InvoiceKey {
     RecipientCount(u64),
     PaidCount(u64),
     LastModifiedLedger(u64),
-    /// Issue #1335: Per-invoice state-validation snapshot / checkpoint.
-    StateSnapshot(u64),
-    /// Issue #1335: Per-invoice recovery marker (set when recovery ran).
-    RecoveryMarker(u64),
-    /// Issue #1336: Per-invoice transaction validation record.
-    TxValidationRecord(u64),
+    /// Issue #1321: Per-invoice search-index entry (tokenised searchable
+    /// fields and ranking metadata) used by the invoice search engine.
+    InvoiceSearchIndex(u64),
+    /// Issue #1321: Per-invoice search document (denormalised, pre-ranked
+    /// view of the invoice used to serve search result pages).
+    InvoiceSearchDoc(u64),
+    /// Issue #1323: Per-invoice payment retry state (attempt counter, next
+    /// retry ledger, backoff stage) for failed payments.
+    PaymentRetryState(u64),
+    /// Issue #1324: Per-invoice aggregation record (rolled-up payment totals
+    /// and counts) written by the aggregation engine.
+    PaymentAggregate(u64),
+    /// Issue #1325: Per-invoice payment schedule definition (trigger, amount,
+    /// cadence) used by the scheduling engine.
+    PaymentSchedule(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -361,18 +358,14 @@ pub enum AddressKey {
     AddressTotal(Address),
     /// Issue #948: Per-address last-activity ledger for incremental flushes.
     AddressLastActive(Address),
-    /// Issue #1332: Role assignment for an address (RBAC).
-    Role(Address),
-    /// Issue #1334: Per-address rate-limit tracking state.
-    RateLimitState(Address),
-    /// Issue #1334: Per-address rate-limit analytics counters.
-    RateLimitAnalytics(Address),
-    /// Issue #1334: Per-address rate-limit exception / override.
-    RateLimitException(Address),
-    /// Issue #1335: Per-address state-validation log.
-    StateValidationLog(Address),
-    /// Issue #1336: Per-address transaction validation log.
-    TxValidationLog(Address),
+    /// Issue #1321: Per-creator list of searchable invoice ids, used to scope
+    /// invoice search results to a creator.
+    CreatorSearchInvoices(Address),
+    /// Issue #1323: Per-payer pending retry queue (invoice ids awaiting a
+    /// retry attempt).
+    PayerRetryQueue(Address),
+    /// Issue #1325: Per-payer list of scheduled payment ids.
+    PayerSchedules(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -405,14 +398,45 @@ pub enum CompoundKey {
     UsedSignatureNonce(u64, Address),
     /// Issue #948: Per-(invoice, recipient) paid flag.
     RecipientPaid(u64, Address),
-    /// Issue #1332: Per-(address, permission) grant record.
-    PermissionGrant(Address, Symbol),
-    /// Issue #1334: Per-(address, operation) rate-limit bucket.
-    RateLimitBucket(Address, Symbol),
-    /// Issue #1335: Per-(invoice, invariant) validation result.
-    InvariantResult(u64, Symbol),
-    /// Issue #1336: Per-(invoice, operation) transaction validation result.
-    TxValidationResult(u64, Symbol),
+    /// Issue #1293: Per-proposal vote record, keyed by `(proposal_id, voter)`.
+    ProposalVote(u64, Address),
+    /// Issue #1293: Per-proposal voter receipt / weight snapshot.
+    ProposalVoterRecord(u64, Address),
+}
+
+// ---------------------------------------------------------------------------
+// Enum 5 — Persistent-tier governance keys (issue #1293)
+// ---------------------------------------------------------------------------
+
+/// Governance proposal and voting keys stored in **persistent** storage.
+///
+/// Split into its own enum because the other persistent enums are already
+/// close to Soroban's 50-variant XDR limit. As with the other enums, always
+/// **append** new variants at the end and never reorder or remove existing
+/// ones.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GovernanceKey {
+    /// Full proposal record for `proposal_id`.
+    Proposal(u64),
+    /// Vote tally (for/against/abstain) for `proposal_id`.
+    ProposalTally(u64),
+    /// Execution / enforcement status for `proposal_id`.
+    ProposalStatus(u64),
+    /// Ledger at which voting closes for `proposal_id`.
+    ProposalDeadline(u64),
+    /// Ledger at which the proposal was created.
+    ProposalCreatedAt(u64),
+    /// List of voters that participated in `proposal_id`.
+    ProposalVoters(u64),
+    /// Per-proposal vote weight snapshot for a single voter.
+    ProposalVoteWeight(u64, Address),
+    /// Per-voter aggregate governance record (voting power, history).
+    VoterRecord(Address),
+    /// Per-voter participation counter.
+    VoterParticipation(Address),
+    /// Per-voter delegated voting power.
+    VoterDelegatedPower(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -741,6 +765,10 @@ mod tests {
         let v: soroban_sdk::Val = k.clone().into_val(env);
         v.to_xdr(env)
     }
+    fn xdr_gk(env: &Env, k: &GovernanceKey) -> soroban_sdk::Bytes {
+        let v: soroban_sdk::Val = k.clone().into_val(env);
+        v.to_xdr(env)
+    }
 
     #[test]
     fn instance_keys_are_unique() {
@@ -769,15 +797,11 @@ mod tests {
             StorageKey::ProtocolFee, StorageKey::ReentrancyGuard,
             StorageKey::MinRecipients, StorageKey::StateVersion,
             StorageKey::DirtyFieldMask,
-            StorageKey::RoleAssignments, StorageKey::AccessAuditLog,
-            StorageKey::AccessAuditSeq, StorageKey::AccessControlEnabled,
-            StorageKey::RateLimitRules, StorageKey::RateLimitConfig,
-            StorageKey::RateLimitAnalytics, StorageKey::RateLimitOpsState,
-            StorageKey::RateLimitExceptions,
-            StorageKey::StateValidationLog, StorageKey::StateRecoveryState,
-            StorageKey::StateValidationSeq,
-            StorageKey::TxValidationConfig, StorageKey::TxValidationLog,
-            StorageKey::TxValidationSeq,
+            StorageKey::WebhookCounter, StorageKey::WebhookMaxRetries,
+            StorageKey::WebhookRetryWindow, StorageKey::FeeConfig,
+            StorageKey::FeeHistoryCounter, StorageKey::ReconciliationCounter,
+            StorageKey::ReconciliationTolerance,
+            StorageKey::IntegritySnapshotCounter, StorageKey::IntegrityEnabled,
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -803,8 +827,9 @@ mod tests {
             InvoiceKey::PaidFlags(id), InvoiceKey::MilestoneFlags(id),
             InvoiceKey::ArchiveMarker(id), InvoiceKey::CreatedLedger(id),
             InvoiceKey::EvSeq(id), InvoiceKey::RecipientsCache(id),
-            InvoiceKey::StateSnapshot(id), InvoiceKey::RecoveryMarker(id),
-            InvoiceKey::TxValidationRecord(id),
+            InvoiceKey::InvoiceSearchIndex(id), InvoiceKey::InvoiceSearchDoc(id),
+            InvoiceKey::PaymentRetryState(id), InvoiceKey::PaymentAggregate(id),
+            InvoiceKey::PaymentSchedule(id),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -831,6 +856,22 @@ mod tests {
         assert_ne!(
             xdr_ik(&env, &InvoiceKey::RecipientsCache(1)),
             xdr_ik(&env, &InvoiceKey::RecipientsCache(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::InvoiceSearchIndex(1)),
+            xdr_ik(&env, &InvoiceKey::InvoiceSearchIndex(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentRetryState(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentRetryState(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentAggregate(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentAggregate(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentSchedule(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentSchedule(2))
         );
     }
 
@@ -900,12 +941,9 @@ mod tests {
             AddressKey::PayerHistory(addr.clone()),
             AddressKey::AddressTotal(addr.clone()),
             AddressKey::AddressLastActive(addr.clone()),
-            AddressKey::Role(addr.clone()),
-            AddressKey::RateLimitState(addr.clone()),
-            AddressKey::RateLimitAnalytics(addr.clone()),
-            AddressKey::RateLimitException(addr.clone()),
-            AddressKey::StateValidationLog(addr.clone()),
-            AddressKey::TxValidationLog(addr.clone()),
+            AddressKey::CreatorSearchInvoices(addr.clone()),
+            AddressKey::PayerRetryQueue(addr.clone()),
+            AddressKey::PayerSchedules(addr.clone()),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -922,3 +960,395 @@ mod tests {
     fn precomputed_prefixes_match_legacy_symbols() {
         // Issue #943: the `const` prefixes must be byte-identical to the
         // `symbol_short!` literals they replaced, otherwise on-chain keys
+        // would silently change.
+        assert_eq!(PREFIX_CREATOR_FEE_BPS, symbol_short!("cr_fee_bp"));
+        assert_eq!(PREFIX_ALLOWED_TOKENS, symbol_short!("alwd_toks"));
+        assert_eq!(PREFIX_PENDING_CREATOR, symbol_short!("pend_cr"));
+        assert_eq!(PREFIX_TOMBSTONE, symbol_short!("tombstone"));
+        assert_eq!(PREFIX_EV_SEQ, symbol_short!("ev_seq"));
+    }
+
+    #[test]
+    fn ev_seq_key_matches_legacy_tuple_shape() {
+        let env = Env::default();
+        let id = 7u64;
+        // The typed key must still be the `EvSeq` variant.
+        assert_eq!(ev_seq_key(id), InvoiceKey::EvSeq(id));
+        // And it must differ from the legacy tuple encoding so the migration
+        // path is explicit rather than accidental.
+        let typed: soroban_sdk::Val = ev_seq_key(id).into_val(&env);
+        let legacy: soroban_sdk::Val = (PREFIX_EV_SEQ, id).into_val(&env);
+        assert_ne!(typed.to_xdr(&env), legacy.to_xdr(&env));
+    }
+
+    #[test]
+    fn hot_path_constructors_match_direct_construction() {
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        let id = 99u64;
+
+        assert_eq!(
+            invoice_key(InvoiceKey::Invoice, id),
+            InvoiceKey::Invoice(id)
+        );
+        assert_eq!(
+            address_key(AddressKey::Reputation, addr.clone()),
+            AddressKey::Reputation(addr.clone())
+        );
+        assert_eq!(
+            compound_key_u64_addr(CompoundKey::Channel, id, addr.clone()),
+            CompoundKey::Channel(id, addr.clone())
+        );
+        assert_eq!(
+            compound_key_addr_addr(
+                CompoundKey::CreatorPayerSet,
+                addr.clone(),
+                addr.clone()
+            ),
+            CompoundKey::CreatorPayerSet(addr.clone(), addr.clone())
+        );
+    }
+
+    #[test]
+    fn key_construction_benchmark_style() {
+        // Issue #943: benchmark-style smoke test. Builds a large batch of
+        // hot-path keys and asserts they are all distinct and cheap to
+        // produce. This is not a wall-clock benchmark (Soroban tests are not
+        // a reliable timing environment) but it guards against regressions
+        // that reintroduce per-call allocation or accidental collisions.
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        const N: u64 = 256;
+
+        let mut seen: soroban_sdk::Vec<soroban_sdk::Bytes> = soroban_sdk::Vec::new(&env);
+        for id in 0..N {
+            let k = invoice_key(InvoiceKey::Invoice, id);
+            let v: soroban_sdk::Val = k.into_val(&env);
+            let xdr = v.to_xdr(&env);
+            assert!(!seen.contains(&xdr), "duplicate invoice key for id {id}");
+            seen.push_back(xdr);
+        }
+
+        for id in 0..N {
+            let k = compound_key_u64_addr(CompoundKey::Channel, id, addr.clone());
+            let v: soroban_sdk::Val = k.into_val(&env);
+            let xdr = v.to_xdr(&env);
+            assert!(!seen.contains(&xdr), "duplicate compound key for id {id}");
+            seen.push_back(xdr);
+        }
+
+        // Address keys are id-independent, so just assert the constructor is
+        // stable and produces the same value as direct construction.
+        let a = address_key(AddressKey::Credit, addr.clone());
+        let b = AddressKey::Credit(addr.clone());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn compound_keys_differ_by_variant() {
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        let id = 1u64;
+        let term = symbol_short!("inv");
+        let keys: &[CompoundKey] = &[
+            CompoundKey::PendingPayout(id, addr.clone()),
+            CompoundKey::Channel(id, addr.clone()),
+            CompoundKey::Nonce(id, addr.clone()),
+            CompoundKey::Velocity(id, addr.clone()),
+            CompoundKey::ReceiptToken(id, addr.clone()),
+            CompoundKey::Accumulator(id, addr.clone()),
+            CompoundKey::Reminder(id, addr.clone()),
+            CompoundKey::ConfidentialPay(id, addr.clone()),
+            CompoundKey::Delegation(id, addr.clone()),
+            CompoundKey::PayerCooldown(id, addr.clone()),
+            CompoundKey::UsedSignatureNonce(id, addr.clone()),
+            CompoundKey::ProposalVote(id, addr.clone()),
+            CompoundKey::ProposalVoterRecord(id, addr.clone()),
+        ];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(
+                    xdr_ck(&env, &keys[i]),
+                    xdr_ck(&env, &keys[j]),
+                    "CompoundKey {i} and {j} collide"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn governance_keys_differ_by_variant() {
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        let id = 1u64;
+        let keys: &[GovernanceKey] = &[
+            GovernanceKey::Proposal(id),
+            GovernanceKey::ProposalTally(id),
+            GovernanceKey::ProposalStatus(id),
+            GovernanceKey::ProposalDeadline(id),
+            GovernanceKey::ProposalCreatedAt(id),
+            GovernanceKey::ProposalVoters(id),
+            GovernanceKey::ProposalVoteWeight(id, addr.clone()),
+            GovernanceKey::VoterRecord(addr.clone()),
+            GovernanceKey::VoterParticipation(addr.clone()),
+            GovernanceKey::VoterDelegatedPower(addr.clone()),
+        ];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(
+                    xdr_gk(&env, &keys[i]),
+                    xdr_gk(&env, &keys[j]),
+                    "GovernanceKey {i} and {j} collide"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn governance_key_helpers_match_direct_construction() {
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        let id = 7u64;
+
+        assert_eq!(governance_proposal_key(id), GovernanceKey::Proposal(id));
+        assert_eq!(governance_tally_key(id), GovernanceKey::ProposalTally(id));
+        assert_eq!(governance_status_key(id), GovernanceKey::ProposalStatus(id));
+        assert_eq!(
+            governance_deadline_key(id),
+            GovernanceKey::ProposalDeadline(id)
+        );
+        assert_eq!(
+            governance_created_at_key(id),
+            GovernanceKey::ProposalCreatedAt(id)
+        );
+        assert_eq!(governance_voters_key(id), GovernanceKey::ProposalVoters(id));
+        assert_eq!(
+            governance_vote_weight_key(id, addr.clone()),
+            GovernanceKey::ProposalVoteWeight(id, addr.clone())
+        );
+        assert_eq!(
+            governance_voter_record_key(addr.clone()),
+            GovernanceKey::VoterRecord(addr.clone())
+        );
+        assert_eq!(
+            governance_voter_participation_key(addr.clone()),
+            GovernanceKey::VoterParticipation(addr.clone())
+        );
+        assert_eq!(
+            governance_voter_delegated_power_key(addr.clone()),
+            GovernanceKey::VoterDelegatedPower(addr.clone())
+        );
+        assert_eq!(
+            governance_proposal_vote_key(id, addr.clone()),
+            CompoundKey::ProposalVote(id, addr.clone())
+        );
+        assert_eq!(
+            governance_proposal_voter_record_key(id, addr.clone()),
+            CompoundKey::ProposalVoterRecord(id, addr.clone())
+        );
+
+        // Proposal-scoped keys must differ across proposal ids.
+        assert_ne!(
+            xdr_gk(&env, &governance_proposal_key(1)),
+            xdr_gk(&env, &governance_proposal_key(2))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #559: Creator Revenue Share
+// ---------------------------------------------------------------------------
+
+/// Creator fee in basis points stored at invoice creation — persistent storage.
+/// Key: (Symbol, u64) → u32
+#[allow(dead_code)]
+#[inline(always)]
+pub fn creator_fee_bps_key(invoice_id: u64) -> (Symbol, u64) {
+    (PREFIX_CREATOR_FEE_BPS, invoice_id)
+}
+
+/// Set of allowed payment tokens — persistent storage.
+/// Key: Symbol → Vec<Address>
+#[inline(always)]
+pub fn allowed_tokens_key() -> Symbol {
+    PREFIX_ALLOWED_TOKENS
+}
+
+// ---------------------------------------------------------------------------
+// Issue #560: Creator Migration
+// ---------------------------------------------------------------------------
+
+/// Pending successor creator address — persistent storage.
+/// Key: (Symbol, u64) → Address
+#[allow(dead_code)]
+#[inline(always)]
+pub fn pending_creator_key(invoice_id: u64) -> (Symbol, u64) {
+    (PREFIX_PENDING_CREATOR, invoice_id)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #562: Soft-Delete with Tombstone
+// ---------------------------------------------------------------------------
+
+/// Tombstone record for soft-deleted invoices — persistent storage.
+/// Key: (Symbol, u64) → Tombstone
+#[allow(dead_code)]
+#[inline(always)]
+pub fn tombstone_key(invoice_id: u64) -> (Symbol, u64) {
+    (PREFIX_TOMBSTONE, invoice_id)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #708: Per-invoice event sequence counter (typed key)
+// ---------------------------------------------------------------------------
+
+/// Per-invoice event sequence counter — temporary storage.
+///
+/// Returns the [`InvoiceKey::EvSeq`] variant for `invoice_id`, replacing the
+/// old inline `(symbol_short!("ev_seq"), invoice_id)` tuple.
+///
+/// Issue #943: the variant is constructed directly (no intermediate tuple or
+/// `Symbol` allocation), so this is a single-field enum wrap.
+#[inline(always)]
+pub fn ev_seq_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::EvSeq(invoice_id)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #948: Incremental state update keys
+// ---------------------------------------------------------------------------
+
+/// Per-invoice funded amount — persistent storage.
+///
+/// Written on its own when funding changes, so the full invoice entry does
+/// not need to be rewritten (issue #948).
+pub fn funded_amount_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::FundedAmount(invoice_id)
+}
+
+/// Per-invoice released amount — persistent storage.
+pub fn released_amount_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::ReleasedAmount(invoice_id)
+}
+
+/// Per-invoice refunded amount — persistent storage.
+pub fn refunded_amount_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::RefundedAmount(invoice_id)
+}
+
+/// Per-invoice status discriminant — persistent storage.
+pub fn status_field_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::StatusField(invoice_id)
+}
+
+/// Per-invoice recipient count — persistent storage.
+pub fn recipient_count_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::RecipientCount(invoice_id)
+}
+
+/// Per-invoice paid-recipient count — persistent storage.
+pub fn paid_count_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::PaidCount(invoice_id)
+}
+
+/// Per-invoice last-modified ledger — persistent storage.
+pub fn last_modified_ledger_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::LastModifiedLedger(invoice_id)
+}
+
+/// Per-(invoice, recipient) paid flag — persistent storage.
+///
+/// Lets a single payout mark one recipient paid without rewriting the whole
+/// `PaidFlags` vector (issue #948).
+pub fn recipient_paid_key(invoice_id: u64, recipient: Address) -> CompoundKey {
+    CompoundKey::RecipientPaid(invoice_id, recipient)
+}
+
+/// Per-address running total — persistent storage.
+pub fn address_total_key(address: Address) -> AddressKey {
+    AddressKey::AddressTotal(address)
+}
+
+/// Per-address last-activity ledger — persistent storage.
+pub fn address_last_active_key(address: Address) -> AddressKey {
+    AddressKey::AddressLastActive(address)
+}
+
+/// Contract-wide incremental state version — instance storage.
+///
+/// Bumped on every incremental write so readers can detect stale views
+/// without re-reading the full entry (issue #948).
+pub fn state_version_key() -> StorageKey {
+    StorageKey::StateVersion
+}
+
+/// Bitmask of dirty per-field flags for the pending incremental flush —
+/// instance storage (issue #948).
+pub fn dirty_field_mask_key() -> StorageKey {
+    StorageKey::DirtyFieldMask
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1293: Governance key helpers
+// ---------------------------------------------------------------------------
+
+/// Governance proposal record — persistent storage.
+pub fn governance_proposal_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::Proposal(proposal_id)
+}
+
+/// Governance proposal tally — persistent storage.
+pub fn governance_tally_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalTally(proposal_id)
+}
+
+/// Governance proposal status — persistent storage.
+pub fn governance_status_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalStatus(proposal_id)
+}
+
+/// Governance proposal voting deadline — persistent storage.
+pub fn governance_deadline_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalDeadline(proposal_id)
+}
+
+/// Governance proposal creation ledger — persistent storage.
+pub fn governance_created_at_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalCreatedAt(proposal_id)
+}
+
+/// Governance proposal voter list — persistent storage.
+pub fn governance_voters_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalVoters(proposal_id)
+}
+
+/// Per-proposal vote weight snapshot for a voter — persistent storage.
+pub fn governance_vote_weight_key(proposal_id: u64, voter: Address) -> GovernanceKey {
+    GovernanceKey::ProposalVoteWeight(proposal_id, voter)
+}
+
+/// Per-voter governance record — persistent storage.
+pub fn governance_voter_record_key(voter: Address) -> GovernanceKey {
+    GovernanceKey::VoterRecord(voter)
+}
+
+/// Per-voter participation counter — persistent storage.
+pub fn governance_voter_participation_key(voter: Address) -> GovernanceKey {
+    GovernanceKey::VoterParticipation(voter)
+}
+
+/// Per-voter delegated voting power — persistent storage.
+pub fn governance_voter_delegated_power_key(voter: Address) -> GovernanceKey {
+    GovernanceKey::VoterDelegatedPower(voter)
+}
+
+/// Per-proposal vote record keyed by `(proposal_id, voter)` — persistent storage.
+pub fn governance_proposal_vote_key(proposal_id: u64, voter: Address) -> CompoundKey {
+    CompoundKey::ProposalVote(proposal_id, voter)
+}
+
+/// Per-proposal voter receipt keyed by `(proposal_id, voter)` — persistent storage.
+pub fn governance_proposal_voter_record_key(proposal_id: u64, voter: Address) -> CompoundKey {
+    CompoundKey::ProposalVoterRecord(proposal_id, voter)
+}
+

@@ -62,10 +62,12 @@ pub enum LogEventKind {
     UpgradeEvent = 4,
     /// A rate-limiting event (limit hit, backoff applied).
     RateLimitEvent = 5,
-    /// An access-control decision (role grant/revoke, permission denied).
-    AccessControl = 6,
+    /// A data integrity event (checksum, hash verification, recovery).
+    IntegrityEvent = 6,
+    /// A payment reconciliation event (mismatch detection, auto-correction).
+    ReconciliationEvent = 7,
     /// Any other event not covered above.
-    Other = 7,
+    Other = 8,
 }
 
 /// A single compliance log entry.
@@ -101,7 +103,7 @@ pub struct AuditStats {
     pub total_appended: u64,
     /// Total entries purged via retention sweeps.
     pub total_purged: u64,
-    /// Count of entries per `LogEventKind` discriminant (0–7).
+    /// Count of entries per `LogEventKind` discriminant (0–8).
     pub counts_by_kind: Map<u32, u64>,
 }
 
@@ -302,134 +304,140 @@ pub fn append(
 }
 
 // ---------------------------------------------------------------------------
-// Access-control audit helpers
+// Integrity / reconciliation audit helpers
 // ---------------------------------------------------------------------------
 
-/// Record an access-control decision in the compliance log.
-///
-/// Convenience wrapper around [`append`] used by the access-control module so
-/// that every role grant, revocation and permission check (allowed or denied)
-/// is captured in the tamper-evident audit trail.
-///
-/// - `actor` — the address that initiated the action (admin for grants, the
-///   subject for denials).
-/// - `target` — the address the decision applies to (the role holder).
-/// - `role` — short tag for the role involved (e.g. `admin`, `operator`).
-/// - `permission` — short tag for the permission checked (e.g. `pause`).
-/// - `decision` — the outcome of the access decision.
-///
-/// Returns the assigned sequence number.
-pub fn record_access_decision(
+/// Append an integrity-related audit entry (checksum, hash verification,
+/// recovery). `action` should be a short tag such as `chk_ok`, `chk_fail`,
+/// `hash_ok`, `hash_bad`, `recovered`, or `rec_fail`.
+pub fn append_integrity_event(
     env: &Env,
+    action: Symbol,
     actor: &Address,
-    target: &Address,
-    role: Symbol,
-    permission: Symbol,
-    decision: AccessDecision,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+    note: String,
 ) -> u64 {
-    let action = match decision {
-        AccessDecision::RoleGranted => symbol_short!("ac_grant"),
-        AccessDecision::RoleRevoked => symbol_short!("ac_revoke"),
-        AccessDecision::Allowed => symbol_short!("ac_allow"),
-        AccessDecision::Denied => symbol_short!("ac_deny"),
-    };
-    let note = String::from_str(env, &format_access_note(env, &role, &permission, decision));
-    let seq = append(
+    append(
         env,
-        LogEventKind::AccessControl,
+        LogEventKind::IntegrityEvent,
         action,
         actor,
-        0,
-        None,
+        invoice_id,
+        data_hash,
         note,
-    );
-    emit_access_decision(env, seq, actor, target, &role, &permission, decision);
-    seq
-}
-
-/// Convenience helper: record a role grant.
-pub fn record_role_granted(
-    env: &Env,
-    admin: &Address,
-    target: &Address,
-    role: Symbol,
-) -> u64 {
-    record_access_decision(
-        env,
-        admin,
-        target,
-        role,
-        symbol_short!("grant"),
-        AccessDecision::RoleGranted,
     )
 }
 
-/// Convenience helper: record a role revocation.
-pub fn record_role_revoked(
+/// Append a reconciliation-related audit entry (mismatch detection,
+/// auto-correction, manual resolution). `action` should be a short tag such as
+/// `rec_ok`, `mismatch`, `corrected`, or `corr_fail`.
+pub fn append_reconciliation_event(
     env: &Env,
-    admin: &Address,
-    target: &Address,
-    role: Symbol,
+    action: Symbol,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+    note: String,
 ) -> u64 {
-    record_access_decision(
+    append(
         env,
-        admin,
-        target,
-        role,
-        symbol_short!("revoke"),
-        AccessDecision::RoleRevoked,
+        LogEventKind::ReconciliationEvent,
+        action,
+        actor,
+        invoice_id,
+        data_hash,
+        note,
     )
 }
 
-/// Convenience helper: record a permission denial.
-pub fn record_permission_denied(
+/// Convenience helper: record a successful integrity verification for an
+/// invoice, binding the verified payload hash into the audit trail.
+pub fn record_integrity_verified(
     env: &Env,
     actor: &Address,
-    role: Symbol,
-    permission: Symbol,
+    invoice_id: u64,
+    data_hash: BytesN<32>,
 ) -> u64 {
-    record_access_decision(
+    append_integrity_event(
         env,
+        symbol_short!("chk_ok"),
         actor,
-        actor,
-        role,
-        permission,
-        AccessDecision::Denied,
+        invoice_id,
+        Some(data_hash),
+        String::from_str(env, "integrity verified"),
     )
 }
 
-fn format_access_note(
+/// Convenience helper: record a failed integrity verification.
+pub fn record_integrity_failure(
     env: &Env,
-    role: &Symbol,
-    permission: &Symbol,
-    decision: AccessDecision,
-) -> String {
-    let outcome = match decision {
-        AccessDecision::RoleGranted => "granted",
-        AccessDecision::RoleRevoked => "revoked",
-        AccessDecision::Allowed => "allowed",
-        AccessDecision::Denied => "denied",
-    };
-    let role_str = symbol_to_str(env, role);
-    let perm_str = symbol_to_str(env, permission);
-    let mut out = String::from_str(env, outcome);
-    out.push_str(&role_str);
-    out.push_str(&String::from_str(env, ":"));
-    out.push_str(&perm_str);
-    out
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("chk_fail"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "integrity check failed"),
+    )
 }
 
-fn symbol_to_str(env: &Env, sym: &Symbol) -> String {
-    let mut buf = [0u8; 32];
-    let len = sym.to_symbol().len() as usize;
-    let _ = env;
-    // Symbols are short ASCII tags; render them into a String.
-    let s = sym.to_symbol();
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(buf.len());
-    buf[..n].copy_from_slice(&bytes[..n]);
-    let _ = len;
-    String::from_str(env, core::str::from_utf8(&buf[..n]).unwrap_or(""))
+/// Convenience helper: record a safe recovery action taken after an integrity
+/// failure.
+pub fn record_integrity_recovery(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_integrity_event(
+        env,
+        symbol_short!("recovered"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "integrity recovery applied"),
+    )
+}
+
+/// Convenience helper: record a reconciliation mismatch detected for an
+/// invoice.
+pub fn record_reconciliation_mismatch(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_reconciliation_event(
+        env,
+        symbol_short!("mismatch"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "reconciliation mismatch"),
+    )
+}
+
+/// Convenience helper: record an auto-correction applied during
+/// reconciliation.
+pub fn record_reconciliation_correction(
+    env: &Env,
+    actor: &Address,
+    invoice_id: u64,
+    data_hash: Option<BytesN<32>>,
+) -> u64 {
+    append_reconciliation_event(
+        env,
+        symbol_short!("corrected"),
+        actor,
+        invoice_id,
+        data_hash,
+        String::from_str(env, "reconciliation auto-correction"),
+    )
 }
 
 // ---------------------------------------------------------------------------

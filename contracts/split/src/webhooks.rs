@@ -26,7 +26,9 @@
 //! The number of registered webhooks is capped at `MAX_WEBHOOKS` so the
 //! per-event dispatch loop has a bounded instruction cost.
 
-use soroban_sdk::{contracttype, symbol_short, Address, Env, IntoVal, String, Symbol, Val, Vec};
+use soroban_sdk::{
+    contracttype, symbol_short, Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
+};
 
 use crate::types::{InvoiceStatus, OptionalInvoiceStatus};
 
@@ -95,6 +97,10 @@ pub const RETRY_BASE_LEDGERS: u32 = 12;
 pub const RETRY_MAX_BACKOFF_LEDGERS: u32 = 720;
 /// Consecutive failed deliveries after which a webhook is auto-disabled.
 pub const AUTO_DISABLE_FAILURES: u32 = 10;
+/// Maximum length in bytes of a webhook signing secret.
+pub const MAX_SECRET_LEN: u32 = 64;
+/// Domain separator mixed into every delivery signature.
+const SIG_DOMAIN: &[u8] = b"split-webhook-v1";
 
 /// Function invoked on a webhook's `target` contract.
 const TARGET_FN: &str = "on_webhook";
@@ -122,6 +128,8 @@ pub struct Webhook {
     pub delivered_count: u64,
     pub failed_count: u64,
     pub consecutive_failures: u32,
+    /// SHA-256 hash of the webhook's signing secret; `None` when unsigned.
+    pub secret_hash: Option<BytesN<32>>,
 }
 
 /// Lifecycle status of a single delivery.
@@ -175,6 +183,8 @@ pub struct WebhookPayload {
     pub status: DeliveryStatus,
     pub attempt: u32,
     pub created_ledger: u32,
+    /// Signature over the payload, present when the webhook has a secret.
+    pub signature: Option<BytesN<32>>,
 }
 
 /// Aggregated tracking statistics for a webhook.
@@ -258,6 +268,17 @@ pub fn get_delivery(env: &Env, delivery_id: u64) -> Option<WebhookDelivery> {
     env.storage().persistent().get(&WebhookKey::Delivery(delivery_id))
 }
 
+impl WebhookPayload {
+    /// Stable numeric encoding of the delivery status, used for signing.
+    pub fn status_code(&self) -> u32 {
+        match self.status {
+            DeliveryStatus::Pending => 0,
+            DeliveryStatus::Delivered => 1,
+            DeliveryStatus::Failed => 2,
+        }
+    }
+}
+
 /// Format a stored delivery into the canonical payload consumed by off-chain
 /// webhook relayers. Formatting is pure and never mutates delivery state.
 pub fn payload_for(delivery: &WebhookDelivery) -> WebhookPayload {
@@ -271,12 +292,21 @@ pub fn payload_for(delivery: &WebhookDelivery) -> WebhookPayload {
         status: delivery.status,
         attempt: delivery.attempts,
         created_ledger: delivery.created_ledger,
+        signature: None,
     }
 }
 
-/// Return a canonical payload for a delivery if it exists.
+/// Return a canonical payload for a delivery if it exists, signed when the
+/// webhook has a signing secret configured.
 pub fn get_delivery_payload(env: &Env, delivery_id: u64) -> Option<WebhookPayload> {
-    get_delivery(env, delivery_id).map(|delivery| payload_for(&delivery))
+    let delivery = get_delivery(env, delivery_id)?;
+    let mut payload = payload_for(&delivery);
+    if let Some(webhook) = get_webhook(env, delivery.webhook_id) {
+        if let Some(secret_hash) = webhook.secret_hash {
+            payload.signature = Some(sign_payload(env, &secret_hash, &payload));
+        }
+    }
+    Some(payload)
 }
 
 fn load_webhook(env: &Env, webhook_id: u64) -> Webhook {
@@ -297,6 +327,51 @@ fn validate_config(endpoint: &String, target: &Option<Address>, event_mask: u32)
     if endpoint.is_empty() && target.is_none() {
         panic!("webhook requires an endpoint or target");
     }
+}
+
+fn validate_secret(secret: &Option<Bytes>) {
+    if let Some(s) = secret {
+        if s.is_empty() {
+            panic!("webhook secret must not be empty");
+        }
+        if s.len() > MAX_SECRET_LEN {
+            panic!("webhook secret too long");
+        }
+    }
+}
+
+/// Hash a signing secret so the raw value is never stored on-chain.
+fn hash_secret(env: &Env, secret: &Bytes) -> BytesN<32> {
+    env.crypto().sha256(secret).into()
+}
+
+/// Compute the signature for a delivery payload.
+///
+/// The digest covers a domain separator, the secret hash, and every
+/// deterministic payload field, so a signature cannot be replayed against a
+/// different delivery, webhook, invoice, event, or attempt.
+pub fn sign_payload(env: &Env, secret_hash: &BytesN<32>, payload: &WebhookPayload) -> BytesN<32> {
+    let mut data = Bytes::new(env);
+    data.extend_from_slice(SIG_DOMAIN);
+    data.extend_from_slice(&secret_hash.to_array());
+    data.extend_from_slice(&payload.delivery_id.to_be_bytes());
+    data.extend_from_slice(&payload.webhook_id.to_be_bytes());
+    data.extend_from_slice(&payload.invoice_id.to_be_bytes());
+    data.extend_from_slice(&payload.event.to_be_bytes());
+    data.extend_from_slice(&payload.attempt.to_be_bytes());
+    data.extend_from_slice(&payload.created_ledger.to_be_bytes());
+    data.extend_from_slice(&payload.status_code().to_be_bytes());
+    env.crypto().sha256(&data).into()
+}
+
+/// Verify a signature against a delivery payload and secret hash.
+pub fn verify_signature(
+    env: &Env,
+    secret_hash: &BytesN<32>,
+    payload: &WebhookPayload,
+    signature: &BytesN<32>,
+) -> bool {
+    sign_payload(env, secret_hash, payload) == *signature
 }
 
 /// Backoff (in ledgers) applied after `attempts` failed attempts.
@@ -320,8 +395,26 @@ pub fn register(
     event_mask: u32,
     invoice_id: Option<u64>,
 ) -> u64 {
+    register_with_secret(env, owner, endpoint, target, event_mask, invoice_id, None)
+}
+
+/// Register a webhook with an optional signing secret. Returns the new webhook id.
+///
+/// Only the SHA-256 hash of `secret` is stored; the raw secret is never
+/// persisted on-chain.
+pub fn register_with_secret(
+    env: &Env,
+    owner: Address,
+    endpoint: String,
+    target: Option<Address>,
+    event_mask: u32,
+    invoice_id: Option<u64>,
+    secret: Option<Bytes>,
+) -> u64 {
     owner.require_auth();
     validate_config(&endpoint, &target, event_mask);
+    validate_secret(&secret);
+    let secret_hash = secret.map(|s| hash_secret(env, &s));
 
     let mut ids = webhook_ids(env);
     if ids.len() >= MAX_WEBHOOKS {
@@ -345,6 +438,7 @@ pub fn register(
         delivered_count: 0,
         failed_count: 0,
         consecutive_failures: 0,
+        secret_hash,
     };
     save_webhook(env, &webhook);
 
@@ -391,6 +485,23 @@ pub fn update(
     env.events().publish(
         (symbol_short!("split"), symbol_short!("wh_upd"), webhook_id),
         (event_mask, active),
+    );
+}
+
+/// Rotate or clear the signing secret of a webhook. Owner only.
+pub fn set_secret(env: &Env, owner: Address, webhook_id: u64, secret: Option<Bytes>) {
+    owner.require_auth();
+    let mut webhook = load_webhook(env, webhook_id);
+    if webhook.owner != owner {
+        panic!("not webhook owner");
+    }
+    validate_secret(&secret);
+    webhook.secret_hash = secret.map(|s| hash_secret(env, &s));
+    save_webhook(env, &webhook);
+
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("wh_sec"), webhook_id),
+        webhook.secret_hash.is_some(),
     );
 }
 
@@ -657,6 +768,11 @@ fn attempt(env: &Env, webhook: Webhook, delivery: &mut WebhookDelivery) {
     delivery.attempts += 1;
     delivery.last_attempt_ledger = now;
 
+    let mut payload = payload_for(delivery);
+    if let Some(secret_hash) = webhook.secret_hash {
+        payload.signature = Some(sign_payload(env, &secret_hash, &payload));
+    }
+
     env.events().publish(
         (symbol_short!("split"), symbol_short!("wh_send"), webhook.id),
         (
@@ -665,6 +781,7 @@ fn attempt(env: &Env, webhook: Webhook, delivery: &mut WebhookDelivery) {
             delivery.event,
             delivery.attempts,
             webhook.endpoint.clone(),
+            payload.signature.clone(),
         ),
     );
 
@@ -1105,6 +1222,306 @@ mod tests {
             );
             let d = list_deliveries(&env, wh_id).get(0).unwrap();
             retry(&env, d.id);
+        });
+    }
+
+    #[test]
+    fn test_register_and_unregister_webhook() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let wh_id = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/hook"),
+                None,
+                EVENT_PAID | EVENT_RELEASED,
+                Some(77),
+            );
+            let webhook = get_webhook(&env, wh_id).unwrap();
+            assert_eq!(webhook.owner, owner);
+            assert_eq!(webhook.event_mask, EVENT_PAID | EVENT_RELEASED);
+            assert_eq!(webhook.invoice_id, Some(77));
+            assert!(webhook.active);
+            assert_eq!(list(&env).len(), 1);
+            assert_eq!(list_by_owner(&env, &owner).len(), 1);
+
+            remove(&env, owner.clone(), wh_id, false);
+            assert!(get_webhook(&env, wh_id).is_none());
+            assert_eq!(list(&env).len(), 0);
+            assert_eq!(list_by_owner(&env, &owner).len(), 0);
+        });
+    }
+
+    #[test]
+    fn test_dispatch_filters_by_mask_and_invoice_scope() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let wh_paid = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/paid"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            let wh_invoice = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/inv"),
+                None,
+                EVENT_ALL,
+                Some(5),
+            );
+
+            dispatch(&env, 5, EVENT_PAID);
+            assert_eq!(list_deliveries(&env, wh_paid).len(), 1);
+            assert_eq!(list_deliveries(&env, wh_invoice).len(), 1);
+
+            dispatch(&env, 6, EVENT_PAID);
+            assert_eq!(list_deliveries(&env, wh_paid).len(), 2);
+            assert_eq!(list_deliveries(&env, wh_invoice).len(), 1);
+
+            dispatch(&env, 5, EVENT_REFUNDED);
+            assert_eq!(list_deliveries(&env, wh_paid).len(), 2);
+            assert_eq!(list_deliveries(&env, wh_invoice).len(), 2);
+        });
+    }
+
+    #[test]
+    fn test_delivery_queue_creation_and_ack() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+
+        let delivery_id = env.as_contract(&contract_id, || {
+            let wh_id = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/queue"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            dispatch(&env, 21, EVENT_PAID);
+            let d = list_deliveries(&env, wh_id).get(0).unwrap();
+            assert_eq!(d.status, DeliveryStatus::Pending);
+            assert_eq!(d.attempts, 1);
+            assert_eq!(d.next_retry_ledger, env.ledger().sequence() + backoff_ledgers(1));
+            assert_eq!(list_invoice_deliveries(&env, 21).len(), 1);
+            d.id
+        });
+
+        env.as_contract(&contract_id, || {
+            let status = ack(&env, owner.clone(), delivery_id, true);
+            assert_eq!(status, DeliveryStatus::Delivered);
+            let d = get_delivery(&env, delivery_id).unwrap();
+            assert_eq!(d.next_retry_ledger, 0);
+        });
+    }
+
+    #[test]
+    fn test_retry_backoff_schedule_is_exponential_and_capped() {
+        assert_eq!(backoff_ledgers(1), RETRY_BASE_LEDGERS);
+        assert_eq!(backoff_ledgers(2), RETRY_BASE_LEDGERS * 2);
+        assert_eq!(backoff_ledgers(3), RETRY_BASE_LEDGERS * 4);
+        assert_eq!(backoff_ledgers(4), RETRY_BASE_LEDGERS * 8);
+        assert_eq!(backoff_ledgers(20), RETRY_MAX_BACKOFF_LEDGERS);
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let wh_id = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/backoff"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            dispatch(&env, 3, EVENT_PAID);
+            let d = list_deliveries(&env, wh_id).get(0).unwrap();
+            assert_eq!(d.next_retry_ledger, env.ledger().sequence() + backoff_ledgers(1));
+
+            env.ledger()
+                .set_sequence_number(env.ledger().sequence() + backoff_ledgers(1));
+            retry(&env, d.id);
+            let d2 = get_delivery(&env, d.id).unwrap();
+            assert_eq!(d2.attempts, 2);
+            assert_eq!(d2.next_retry_ledger, env.ledger().sequence() + backoff_ledgers(2));
+        });
+    }
+
+    #[test]
+    fn test_terminal_failure_and_auto_disable() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let wh_id = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/fail"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            dispatch(&env, 8, EVENT_PAID);
+            let d = list_deliveries(&env, wh_id).get(0).unwrap();
+
+            for attempt_num in 1..MAX_DELIVERY_ATTEMPTS {
+                env.ledger()
+                    .set_sequence_number(env.ledger().sequence() + backoff_ledgers(attempt_num));
+                retry(&env, d.id);
+            }
+
+            let final_delivery = get_delivery(&env, d.id).unwrap();
+            assert_eq!(final_delivery.status, DeliveryStatus::Failed);
+            assert_eq!(final_delivery.attempts, MAX_DELIVERY_ATTEMPTS);
+            assert_eq!(final_delivery.next_retry_ledger, 0);
+
+            let stats = get_webhook_stats(&env, wh_id).unwrap();
+            assert_eq!(stats.failed_count, 1);
+            assert_eq!(stats.pending_count, 0);
+            assert_eq!(stats.consecutive_failures, 1);
+
+            // Drive consecutive failures to the auto-disable threshold.
+            let mut last_id = d.id;
+            for _ in 1..AUTO_DISABLE_FAILURES {
+                dispatch(&env, 8, EVENT_PAID);
+                let deliveries = list_deliveries(&env, wh_id);
+                last_id = deliveries.get(deliveries.len() - 1).unwrap().id;
+                for attempt_num in 1..MAX_DELIVERY_ATTEMPTS {
+                    env.ledger().set_sequence_number(
+                        env.ledger().sequence() + backoff_ledgers(attempt_num),
+                    );
+                    retry(&env, last_id);
+                }
+            }
+            assert_eq!(get_delivery(&env, last_id).unwrap().status, DeliveryStatus::Failed);
+            let webhook = get_webhook(&env, wh_id).unwrap();
+            assert!(!webhook.active);
+            assert_eq!(webhook.consecutive_failures, AUTO_DISABLE_FAILURES);
+        });
+    }
+
+    #[test]
+    fn test_signature_generation_and_verification() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let secret = Bytes::from_slice(&env, b"test-webhook-secret");
+            let wh_id = register_with_secret(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/signed"),
+                None,
+                EVENT_PAID,
+                None,
+                Some(secret.clone()),
+            );
+            let webhook = get_webhook(&env, wh_id).unwrap();
+            let secret_hash = webhook.secret_hash.clone().unwrap();
+            assert_eq!(secret_hash, hash_secret(&env, &secret));
+
+            dispatch(&env, 12, EVENT_PAID);
+            let d = list_deliveries(&env, wh_id).get(0).unwrap();
+            let payload = get_delivery_payload(&env, d.id).unwrap();
+            let signature = payload.signature.clone().unwrap();
+            assert!(verify_signature(&env, &secret_hash, &payload, &signature));
+
+            // Tampered payload must not verify.
+            let mut tampered = payload.clone();
+            tampered.invoice_id = 13;
+            assert!(!verify_signature(&env, &secret_hash, &tampered, &signature));
+
+            // Wrong secret must not verify.
+            let other_hash = hash_secret(&env, &Bytes::from_slice(&env, b"other-secret"));
+            assert!(!verify_signature(&env, &other_hash, &payload, &signature));
+
+            // Unsigned webhook produces no signature.
+            let wh_plain = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/plain"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            dispatch(&env, 12, EVENT_PAID);
+            let plain = list_deliveries(&env, wh_plain).get(0).unwrap();
+            assert!(get_delivery_payload(&env, plain.id).unwrap().signature.is_none());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "not webhook owner")]
+    fn test_access_control_ack_requires_owner() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let wh_id = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/acl"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            dispatch(&env, 1, EVENT_PAID);
+            let d = list_deliveries(&env, wh_id).get(0).unwrap();
+            ack(&env, attacker.clone(), d.id, true);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "not webhook owner")]
+    fn test_access_control_update_requires_owner() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::SplitContract, ());
+        let owner = Address::generate(&env);
+        let attacker = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let wh_id = register(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "https://example.com/acl2"),
+                None,
+                EVENT_PAID,
+                None,
+            );
+            update(
+                &env,
+                attacker.clone(),
+                wh_id,
+                String::from_str(&env, "https://evil.example.com"),
+                None,
+                EVENT_ALL,
+                None,
+                true,
+            );
         });
     }
 
