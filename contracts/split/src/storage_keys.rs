@@ -278,6 +278,21 @@ pub enum InvoiceKey {
     RecipientCount(u64),
     PaidCount(u64),
     LastModifiedLedger(u64),
+    /// Issue #1321: Per-invoice search-index entry (tokenised searchable
+    /// fields and ranking metadata) used by the invoice search engine.
+    InvoiceSearchIndex(u64),
+    /// Issue #1321: Per-invoice search document (denormalised, pre-ranked
+    /// view of the invoice used to serve search result pages).
+    InvoiceSearchDoc(u64),
+    /// Issue #1323: Per-invoice payment retry state (attempt counter, next
+    /// retry ledger, backoff stage) for failed payments.
+    PaymentRetryState(u64),
+    /// Issue #1324: Per-invoice aggregation record (rolled-up payment totals
+    /// and counts) written by the aggregation engine.
+    PaymentAggregate(u64),
+    /// Issue #1325: Per-invoice payment schedule definition (trigger, amount,
+    /// cadence) used by the scheduling engine.
+    PaymentSchedule(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +332,14 @@ pub enum AddressKey {
     AddressTotal(Address),
     /// Issue #948: Per-address last-activity ledger for incremental flushes.
     AddressLastActive(Address),
+    /// Issue #1321: Per-creator list of searchable invoice ids, used to scope
+    /// invoice search results to a creator.
+    CreatorSearchInvoices(Address),
+    /// Issue #1323: Per-payer pending retry queue (invoice ids awaiting a
+    /// retry attempt).
+    PayerRetryQueue(Address),
+    /// Issue #1325: Per-payer list of scheduled payment ids.
+    PayerSchedules(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +612,9 @@ mod tests {
             InvoiceKey::PaidFlags(id), InvoiceKey::MilestoneFlags(id),
             InvoiceKey::ArchiveMarker(id), InvoiceKey::CreatedLedger(id),
             InvoiceKey::EvSeq(id), InvoiceKey::RecipientsCache(id),
+            InvoiceKey::InvoiceSearchIndex(id), InvoiceKey::InvoiceSearchDoc(id),
+            InvoiceKey::PaymentRetryState(id), InvoiceKey::PaymentAggregate(id),
+            InvoiceKey::PaymentSchedule(id),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -615,6 +641,22 @@ mod tests {
         assert_ne!(
             xdr_ik(&env, &InvoiceKey::RecipientsCache(1)),
             xdr_ik(&env, &InvoiceKey::RecipientsCache(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::InvoiceSearchIndex(1)),
+            xdr_ik(&env, &InvoiceKey::InvoiceSearchIndex(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentRetryState(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentRetryState(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentAggregate(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentAggregate(2))
+        );
+        assert_ne!(
+            xdr_ik(&env, &InvoiceKey::PaymentSchedule(1)),
+            xdr_ik(&env, &InvoiceKey::PaymentSchedule(2))
         );
     }
 
@@ -684,6 +726,9 @@ mod tests {
             AddressKey::PayerHistory(addr.clone()),
             AddressKey::AddressTotal(addr.clone()),
             AddressKey::AddressLastActive(addr.clone()),
+            AddressKey::CreatorSearchInvoices(addr.clone()),
+            AddressKey::PayerRetryQueue(addr.clone()),
+            AddressKey::PayerSchedules(addr.clone()),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -789,6 +834,7 @@ mod tests {
         let env = Env::default();
         let addr = soroban_sdk::Address::generate(&env);
         let id = 1u64;
+        let term = symbol_short!("inv");
         let keys: &[CompoundKey] = &[
             CompoundKey::PendingPayout(id, addr.clone()),
             CompoundKey::Channel(id, addr.clone()),
