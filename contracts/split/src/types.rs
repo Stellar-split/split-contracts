@@ -361,6 +361,8 @@ pub enum AdminRole {
 /// - Creator  : may call `create_invoice`.
 /// - Operator : may call `release` / `release_invoice`.
 /// - Auditor  : read-only; may call `get_invoice` and other query entry points.
+/// - Payer    : may contribute funds toward invoices.
+/// - Recipient: may claim / receive payouts for invoices.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Role {
@@ -368,6 +370,8 @@ pub enum Role {
     Creator,
     Operator,
     Auditor,
+    Payer,
+    Recipient,
 }
 
 /// Category of a token transfer recorded in the audit log.
@@ -2504,6 +2508,80 @@ pub struct ReversibleOp {
     pub undone_at: Option<u64>,
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1320: Invoice notification types
+// ---------------------------------------------------------------------------
+
+/// Issue #1320: Invoice lifecycle events that can trigger a notification.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvoiceNotificationEventKind {
+    /// The invoice was created.
+    InvoiceCreated,
+    /// A payment was applied to the invoice.
+    PaymentReceived,
+    /// The invoice reached its funding target.
+    InvoiceFunded,
+    /// Funds were released to recipients.
+    InvoiceReleased,
+    /// The invoice was refunded.
+    InvoiceRefunded,
+    /// The invoice was cancelled.
+    InvoiceCancelled,
+    /// The invoice passed its deadline without being funded.
+    InvoiceExpired,
+    /// A dispute was raised against the invoice.
+    DisputeRaised,
+}
+
+/// Issue #1320: A reusable notification template keyed by event kind.
+///
+/// `subject` and `body` are format strings; the `{invoice_id}`, `{amount}`
+/// and `{status}` placeholders are substituted at dispatch time.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct NotificationTemplate {
+    pub id: u64,
+    pub event_kind: InvoiceNotificationEventKind,
+    pub subject: String,
+    pub body: String,
+    pub active: bool,
+    pub created_at: u64,
+}
+
+/// Issue #1320: Delivery state of a dispatched notification.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeliveryStatus {
+    /// Queued but not yet dispatched.
+    Pending,
+    /// Handed off to the notification channel.
+    Sent,
+    /// Confirmed delivered to the recipient.
+    Delivered,
+    /// Delivery failed after all retries.
+    Failed,
+}
+
+/// Issue #1320: On-chain record of one notification dispatched for an
+/// invoice event, including its delivery tracking state.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct InvoiceNotificationRecord {
+    pub id: u64,
+    pub invoice_id: u64,
+    pub event_kind: InvoiceNotificationEventKind,
+    pub recipient: Address,
+    /// Template used to render this notification, if any.
+    pub template_id: Option<u64>,
+    pub subject: String,
+    pub body: String,
+    pub status: DeliveryStatus,
+    pub attempts: u32,
+    pub created_at: u64,
+    pub delivered_at: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::InvoiceStatus;
@@ -2664,6 +2742,16 @@ pub enum Permission {
     ViewAudit,
     /// Encrypt or decrypt sensitive data.
     ManageEncryption,
+    /// Read invoice data.
+    ViewInvoice,
+    /// Update invoice configuration.
+    UpdateInvoice,
+    /// Claim a recipient payout.
+    Claim,
+    /// Freeze or unfreeze an invoice.
+    Freeze,
+    /// Configure contract-wide settings.
+    Configure,
 }
 
 /// Wrapper for Optional<Permission> - Soroban SDK doesn't support Option<T> for contracttype enums
@@ -2726,6 +2814,148 @@ pub struct AccessAnalytics {
     pub checks_failed: u32,
     /// Last active timestamp.
     pub last_active: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1332: Access control types
+// ---------------------------------------------------------------------------
+
+/// Result of an access-control enforcement check.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessCheckResult {
+    /// Whether the caller was permitted to perform the action.
+    pub allowed: bool,
+    /// The permission that was evaluated.
+    pub permission: Permission,
+    /// The role that satisfied the check, if any.
+    pub matched_role: Option<Role>,
+    /// Ledger timestamp of the check.
+    pub timestamp: u64,
+}
+
+/// Audit record written whenever an access-control decision is made.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct AccessAuditEntry {
+    /// Address that attempted the action.
+    pub actor: Address,
+    /// Permission that was checked.
+    pub permission: Permission,
+    /// Whether access was granted.
+    pub allowed: bool,
+    /// Human-readable reason for the decision.
+    pub reason: Symbol,
+    /// Ledger sequence at the time of the decision.
+    pub ledger: u32,
+    /// Ledger timestamp at the time of the decision.
+    pub timestamp: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1334: Rate limiting types
+// ---------------------------------------------------------------------------
+
+/// A rate-limit rule for a single operation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimitRule {
+    /// Operation the rule applies to (e.g. `pay`, `create`).
+    pub operation: Symbol,
+    /// Maximum number of calls allowed within `window_secs`.
+    pub max_calls: u32,
+    /// Length of the rate-limit window, in seconds.
+    pub window_secs: u64,
+    /// Minimum seconds between consecutive calls (0 = no cooldown).
+    pub cooldown_secs: u64,
+}
+
+/// Per-actor tracking state for a rate-limit rule.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RateLimitState {
+    /// Number of calls recorded in the current window.
+    pub call_count: u32,
+    /// Timestamp at which the current window started.
+    pub window_start: u64,
+    /// Timestamp of the most recent call.
+    pub last_call: u64,
+    /// Timestamp at which the actor is next allowed to call (0 = now).
+    pub blocked_until: u64,
+}
+
+/// Outcome of a rate-limit check.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimitResult {
+    /// Whether the call is permitted.
+    pub allowed: bool,
+    /// Calls remaining in the current window.
+    pub remaining: u32,
+    /// Seconds until the caller may retry (0 when allowed).
+    pub retry_after_secs: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1335: State validation types
+// ---------------------------------------------------------------------------
+
+/// Severity of a state-validation finding.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValidationSeverity {
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+/// A single finding produced by state validation.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ValidationIssue {
+    /// Machine-readable code identifying the issue.
+    pub code: Symbol,
+    /// Severity of the issue.
+    pub severity: ValidationSeverity,
+    /// Human-readable description.
+    pub message: Symbol,
+}
+
+/// Result of validating an invoice's state.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct StateValidationResult {
+    /// Whether the state passed all checks.
+    pub valid: bool,
+    /// Invoice that was validated.
+    pub invoice_id: u64,
+    /// Issues discovered during validation (empty when valid).
+    pub issues: Vec<ValidationIssue>,
+    /// Whether an automatic recovery was applied.
+    pub recovered: bool,
+    /// Ledger timestamp of the validation.
+    pub timestamp: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1336: Transaction validation types
+// ---------------------------------------------------------------------------
+
+/// Result of validating a transaction before execution.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct TransactionValidationResult {
+    /// Whether the transaction passed validation.
+    pub valid: bool,
+    /// Machine-readable code for the first failure (empty when valid).
+    pub error_code: Symbol,
+    /// Human-readable description of the failure (empty when valid).
+    pub error_message: Symbol,
+    /// Number of checks performed.
+    pub checks_performed: u32,
+    /// Ledger timestamp of the validation.
+    pub timestamp: u64,
 }
 
 // ---------------------------------------------------------------------------

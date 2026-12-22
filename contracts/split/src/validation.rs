@@ -634,6 +634,324 @@ pub fn validate_token_contract(env: &Env, token: &Address) -> Result<(), Contrac
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1336: transaction-level validation
+// ---------------------------------------------------------------------------
+
+/// Issue #1336: Maximum number of operations allowed in a single transaction
+/// batch. Bounds the work performed by the validation loop.
+pub const MAX_TRANSACTION_OPERATIONS: u32 = 64;
+
+/// Issue #1336: Maximum number of distinct signers/authorizers accepted for a
+/// single transaction.
+pub const MAX_TRANSACTION_SIGNERS: u32 = 32;
+
+/// Issue #1336: Maximum length (in bytes) of an opaque transaction memo.
+pub const MAX_TRANSACTION_MEMO_LEN: u32 = 256;
+
+/// Issue #1336: Storage key prefix used to record in-flight transaction
+/// guards (reentrancy-style protection).
+const TX_GUARD_KEY: &[u8] = b"tx_guard";
+
+/// Issue #1336: A single operation inside a transaction batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransactionOperation {
+    /// Recipient of the operation's funds.
+    pub recipient: Address,
+    /// Amount transferred by the operation, in token base units.
+    pub amount: i128,
+    /// Optional per-operation deadline (ledger timestamp).
+    pub deadline: Option<u64>,
+}
+
+/// Issue #1336: Validate a single transaction operation's inputs.
+///
+/// Checks:
+/// 1. `amount` is strictly positive — [ContractError::ZeroAmountNotAllowed]
+/// 2. `amount` is within [`MAX_INVOICE_TOTAL`] — [ContractError::ArithmeticOverflow]
+/// 3. `recipient` is a valid, non-self address — [ContractError::InvalidRecipientAddress]
+/// 4. when present, `deadline` is in the future and within the horizon —
+///    [ContractError::DeadlinePassed] / [ContractError::InvalidDeadline]
+///
+/// # Errors
+/// Returns the first failing check's error.
+pub fn validate_transaction_operation(
+    env: &Env,
+    op: &TransactionOperation,
+) -> Result<(), ContractError> {
+    if op.amount <= 0 {
+        return Err(ContractError::ZeroAmountNotAllowed);
+    }
+    if op.amount > MAX_INVOICE_TOTAL {
+        return Err(ContractError::ArithmeticOverflow);
+    }
+    validate_recipient_address(env, &op.recipient)?;
+    if let Some(deadline) = op.deadline {
+        validate_deadline(env, deadline)?;
+    }
+    Ok(())
+}
+
+/// Issue #1336: Validate the inputs of a whole transaction batch.
+///
+/// Checks, in order:
+/// 1. the batch is non-empty — [ContractError::EmptyRecipientList]
+/// 2. the batch is at most [`MAX_TRANSACTION_OPERATIONS`] — [ContractError::BatchLimitExceeded]
+/// 3. every operation passes [`validate_transaction_operation`]
+/// 4. the summed amount does not overflow `i128` nor exceed
+///    [`MAX_INVOICE_TOTAL`] — [ContractError::ArithmeticOverflow]
+///
+/// # Errors
+/// Returns the first failing check's error.
+pub fn validate_transaction_inputs(
+    env: &Env,
+    operations: &Vec<TransactionOperation>,
+) -> Result<i128, ContractError> {
+    if operations.is_empty() {
+        return Err(ContractError::EmptyRecipientList);
+    }
+    if operations.len() > MAX_TRANSACTION_OPERATIONS {
+        return Err(ContractError::BatchLimitExceeded);
+    }
+    let mut total: i128 = 0;
+    for op in operations.iter() {
+        validate_transaction_operation(env, &op)?;
+        total = checked_add_amount(total, op.amount)?;
+    }
+    if total > MAX_INVOICE_TOTAL {
+        return Err(ContractError::ArithmeticOverflow);
+    }
+    Ok(total)
+}
+
+/// Issue #1336: Validate the signer/authorizer list of a transaction.
+///
+/// Checks:
+/// - the list is non-empty — [ContractError::EmptyRecipientList]
+/// - the list is at most [`MAX_TRANSACTION_SIGNERS`] — [ContractError::BatchLimitExceeded]
+/// - every signer is a valid address — [ContractError::InvalidRecipientAddress]
+/// - no signer appears twice — [ContractError::DuplicateRecipient]
+///
+/// # Errors
+/// Returns the first failing check's error.
+pub fn validate_transaction_signers(
+    env: &Env,
+    signers: &Vec<Address>,
+) -> Result<(), ContractError> {
+    if signers.is_empty() {
+        return Err(ContractError::EmptyRecipientList);
+    }
+    if signers.len() > MAX_TRANSACTION_SIGNERS {
+        return Err(ContractError::BatchLimitExceeded);
+    }
+    validate_recipient_addresses(env, signers)?;
+    assert_unique_recipients(env, signers)
+}
+
+/// Issue #1336: Validate an opaque transaction memo.
+///
+/// # Errors
+/// Returns [ContractError::InvalidAmount] when the memo exceeds
+/// [`MAX_TRANSACTION_MEMO_LEN`] bytes.
+pub fn validate_transaction_memo(memo: &Bytes) -> Result<(), ContractError> {
+    if memo.len() > MAX_TRANSACTION_MEMO_LEN {
+        return Err(ContractError::InvalidAmount);
+    }
+    Ok(())
+}
+
+/// Issue #1336: Verify the logical preconditions of a transaction before it
+/// is applied.
+///
+/// Checks:
+/// - the transaction has at least one operation — [ContractError::EmptyRecipientList]
+/// - the transaction has at least one signer — [ContractError::EmptyRecipientList]
+/// - the fee rate is within the platform cap — [ContractError::FeeSumExceedsCap]
+/// - the fee amount is non-negative and does not exceed the transaction total —
+///   [ContractError::InvalidAmount]
+/// - the transaction total does not exceed the caller-supplied `available`
+///   balance — [ContractError::InsufficientBalance]
+///
+/// # Errors
+/// Returns the first failing check's error.
+pub fn verify_transaction_preconditions(
+    env: &Env,
+    operations: &Vec<TransactionOperation>,
+    signers: &Vec<Address>,
+    fee_bps: u32,
+    fee_amount: i128,
+    available: i128,
+) -> Result<i128, ContractError> {
+    let total = validate_transaction_inputs(env, operations)?;
+    validate_transaction_signers(env, signers)?;
+    validate_fee_rate(fee_bps)?;
+    if fee_amount < 0 {
+        return Err(ContractError::InvalidAmount);
+    }
+    if fee_amount > total {
+        return Err(ContractError::InvalidAmount);
+    }
+    if available < 0 || total > available {
+        return Err(ContractError::InsufficientBalance);
+    }
+    Ok(total)
+}
+
+/// Issue #1336: Verify that a transaction's recorded state is internally
+/// consistent.
+///
+/// `recorded_total` must equal the sum of the operation amounts, and
+/// `recorded_fee` must not exceed the total. Any mismatch indicates a
+/// corrupted or tampered transaction record.
+///
+/// # Errors
+/// - [ContractError::InvalidAmount] when the recorded totals disagree.
+/// - [ContractError::ArithmeticOverflow] when the sum overflows `i128`.
+pub fn verify_transaction_state(
+    operations: &Vec<TransactionOperation>,
+    recorded_total: i128,
+    recorded_fee: i128,
+) -> Result<(), ContractError> {
+    let mut total: i128 = 0;
+    for op in operations.iter() {
+        total = checked_add_amount(total, op.amount)?;
+    }
+    if total != recorded_total {
+        return Err(ContractError::InvalidAmount);
+    }
+    if recorded_fee < 0 || recorded_fee > recorded_total {
+        return Err(ContractError::InvalidAmount);
+    }
+    Ok(())
+}
+
+/// Issue #1336: Compute the fee for a transaction total, guarding against
+/// overflow.
+///
+/// # Errors
+/// - [ContractError::InvalidAmount] when `total` is negative or `fee_bps`
+///   exceeds [`BASIS_POINTS_TOTAL`].
+/// - [ContractError::ArithmeticOverflow] when the intermediate product
+///   overflows `i128`.
+pub fn checked_transaction_fee(total: i128, fee_bps: u32) -> Result<i128, ContractError> {
+    if total < 0 {
+        return Err(ContractError::InvalidAmount);
+    }
+    assert_valid_bps(fee_bps)?;
+    let scaled = total
+        .checked_mul(fee_bps as i128)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    Ok(scaled / BASIS_POINTS_TOTAL as i128)
+}
+
+/// Issue #1336: Reentrancy-style guard key for a transaction id.
+fn tx_guard_key(env: &Env, tx_id: u64) -> Val {
+    let mut key: Vec<Val> = Vec::new(env);
+    key.push_back(Bytes::from_slice(env, TX_GUARD_KEY).into_val(env));
+    key.push_back(tx_id.into_val(env));
+    key.into_val(env)
+}
+
+/// Issue #1336: Returns `true` when a transaction with `tx_id` is currently
+/// in flight (its guard is set).
+pub fn is_transaction_in_flight(env: &Env, tx_id: u64) -> bool {
+    env.storage().persistent().has(&tx_guard_key(env, tx_id))
+}
+
+/// Issue #1336: Enter a transaction, rejecting re-entrant execution of the
+/// same transaction id.
+///
+/// # Errors
+/// Returns [ContractError::ReentrancyDetected] when the guard for `tx_id` is
+/// already set.
+pub fn enter_transaction(env: &Env, tx_id: u64) -> Result<(), ContractError> {
+    let key = tx_guard_key(env, tx_id);
+    if env.storage().persistent().has(&key) {
+        return Err(ContractError::ReentrancyDetected);
+    }
+    env.storage().persistent().set(&key, &true);
+    Ok(())
+}
+
+/// Issue #1336: Leave a transaction, clearing its in-flight guard.
+pub fn exit_transaction(env: &Env, tx_id: u64) {
+    env.storage().persistent().remove(&tx_guard_key(env, tx_id));
+}
+
+/// Issue #1336: Run `f` inside the reentrancy guard for `tx_id`.
+///
+/// The guard is always cleared when `f` returns, so a failed transaction
+/// cannot leave the id permanently locked.
+///
+/// # Errors
+/// Returns [ContractError::ReentrancyDetected] when `tx_id` is already in
+/// flight, otherwise propagates `f`'s error.
+pub fn with_transaction_guard<T>(
+    env: &Env,
+    tx_id: u64,
+    f: impl FnOnce() -> Result<T, ContractError>,
+) -> Result<T, ContractError> {
+    enter_transaction(env, tx_id)?;
+    let result = f();
+    exit_transaction(env, tx_id);
+    result
+}
+
+/// Issue #1336: Verify that `signer` has authorised the transaction.
+///
+/// Uses `require_auth` on the signer address, which traps the invocation when
+/// authorisation is missing.  The signer must also be a valid address.
+///
+/// # Errors
+/// Returns [ContractError::InvalidRecipientAddress] when the signer address
+/// is malformed.
+pub fn verify_transaction_authorization(
+    env: &Env,
+    signer: &Address,
+) -> Result<(), ContractError> {
+    validate_recipient_address(env, signer)?;
+    signer.require_auth();
+    Ok(())
+}
+
+/// Issue #1336: Full transaction validation entry point.
+///
+/// Runs input validation, logic verification, safety checks and
+/// authorisation in a single call:
+/// 1. [`validate_transaction_inputs`] — bounds, addresses, amounts, total
+/// 2. [`validate_transaction_signers`] — signer list shape and uniqueness
+/// 3. [`validate_transaction_memo`] — memo length
+/// 4. [`verify_transaction_preconditions`] — fee cap, fee amount, balance
+/// 5. [`verify_transaction_authorization`] for every signer
+///
+/// Returns the validated transaction total.
+///
+/// # Errors
+/// Returns the first failing check's error.
+pub fn validate_transaction(
+    env: &Env,
+    operations: &Vec<TransactionOperation>,
+    signers: &Vec<Address>,
+    memo: &Bytes,
+    fee_bps: u32,
+    fee_amount: i128,
+    available: i128,
+) -> Result<i128, ContractError> {
+    validate_transaction_memo(memo)?;
+    let total = verify_transaction_preconditions(
+        env,
+        operations,
+        signers,
+        fee_bps,
+        fee_amount,
+        available,
+    )?;
+    for signer in signers.iter() {
+        verify_transaction_authorization(env, &signer)?;
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,5 +1579,266 @@ mod tests {
         assert_eq!(evaluate_oracle_condition(100, 1, 99), Ok(false));
         assert_eq!(evaluate_oracle_condition(100, 2, 100), Ok(true));
         assert_eq!(evaluate_oracle_condition(100, 2, 101), Ok(false));
+    }
+
+    // --- transaction validation (issue #1336) ---
+
+    fn tx_ops(env: &Env, amounts: &[i128]) -> Vec<TransactionOperation> {
+        let mut ops = Vec::new(env);
+        for amt in amounts {
+            ops.push_back(TransactionOperation {
+                recipient: Address::generate(env),
+                amount: *amt,
+                deadline: None,
+            });
+        }
+        ops
+    }
+
+    #[test]
+    fn transaction_inputs_validate_bounds_and_amounts() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register(crate::SplitContract, ());
+        env.as_contract(&contract_id, || {
+            let ops = tx_ops(&env, &[100, 250]);
+            assert_eq!(validate_transaction_inputs(&env, &ops), Ok(350));
+
+            // Empty batch rejected.
+            let empty: Vec<TransactionOperation> = Vec::new(&env);
+            assert_eq!(
+                validate_transaction_inputs(&env, &empty),
+                Err(ContractError::EmptyRecipientList)
+            );
+
+            // Non-positive amount rejected.
+            let bad = tx_ops(&env, &[100, 0]);
+            assert_eq!(
+                validate_transaction_inputs(&env, &bad),
+                Err(ContractError::ZeroAmountNotAllowed)
+            );
+
+            // Amount above the invoice total cap rejected.
+            let huge = tx_ops(&env, &[MAX_INVOICE_TOTAL + 1]);
+            assert_eq!(
+                validate_transaction_inputs(&env, &huge),
+                Err(ContractError::ArithmeticOverflow)
+            );
+
+            // Batch limit enforced.
+            let mut many = Vec::new(&env);
+            for _ in 0..=MAX_TRANSACTION_OPERATIONS {
+                many.push_back(TransactionOperation {
+                    recipient: Address::generate(&env),
+                    amount: 1,
+                    deadline: None,
+                });
+            }
+            assert_eq!(
+                validate_transaction_inputs(&env, &many),
+                Err(ContractError::BatchLimitExceeded)
+            );
+        });
+    }
+
+    #[test]
+    fn transaction_operation_rejects_self_and_past_deadline() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register(crate::SplitContract, ());
+        env.as_contract(&contract_id, || {
+            let self_op = TransactionOperation {
+                recipient: contract_id.clone(),
+                amount: 10,
+                deadline: None,
+            };
+            assert_eq!(
+                validate_transaction_operation(&env, &self_op),
+                Err(ContractError::InvalidRecipientAddress)
+            );
+
+            let past = TransactionOperation {
+                recipient: Address::generate(&env),
+                amount: 10,
+                deadline: Some(1_000),
+            };
+            assert_eq!(
+                validate_transaction_operation(&env, &past),
+                Err(ContractError::DeadlinePassed)
+            );
+
+            let future = TransactionOperation {
+                recipient: Address::generate(&env),
+                amount: 10,
+                deadline: Some(2_000),
+            };
+            assert_eq!(validate_transaction_operation(&env, &future), Ok(()));
+        });
+    }
+
+    #[test]
+    fn transaction_signers_and_memo_validated() {
+        let env = Env::default();
+        let contract_id = env.register(crate::SplitContract, ());
+        env.as_contract(&contract_id, || {
+            let signers = addrs(&env, 2);
+            assert_eq!(validate_transaction_signers(&env, &signers), Ok(()));
+
+            let empty: Vec<Address> = Vec::new(&env);
+            assert_eq!(
+                validate_transaction_signers(&env, &empty),
+                Err(ContractError::EmptyRecipientList)
+            );
+
+            let mut dup = Vec::new(&env);
+            let a = Address::generate(&env);
+            dup.push_back(a.clone());
+            dup.push_back(a.clone());
+            assert_eq!(
+                validate_transaction_signers(&env, &dup),
+                Err(ContractError::DuplicateRecipient)
+            );
+
+            let mut too_many = Vec::new(&env);
+            for _ in 0..=MAX_TRANSACTION_SIGNERS {
+                too_many.push_back(Address::generate(&env));
+            }
+            assert_eq!(
+                validate_transaction_signers(&env, &too_many),
+                Err(ContractError::BatchLimitExceeded)
+            );
+
+            let ok_memo = Bytes::from_array(&env, &[1, 2, 3]);
+            assert_eq!(validate_transaction_memo(&ok_memo), Ok(()));
+            let mut long = Bytes::new(&env);
+            for _ in 0..=MAX_TRANSACTION_MEMO_LEN {
+                long.push_back(0);
+            }
+            assert_eq!(
+                validate_transaction_memo(&long),
+                Err(ContractError::InvalidAmount)
+            );
+        });
+    }
+
+    #[test]
+    fn transaction_preconditions_check_fee_and_balance() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register(crate::SplitContract, ());
+        env.as_contract(&contract_id, || {
+            let ops = tx_ops(&env, &[100, 100]);
+            let signers = addrs(&env, 1);
+
+            assert_eq!(
+                verify_transaction_preconditions(&env, &ops, &signers, 100, 2, 500),
+                Ok(200)
+            );
+
+            // Fee above the platform cap.
+            assert_eq!(
+                verify_transaction_preconditions(&env, &ops, &signers, 100_000, 2, 500),
+                Err(ContractError::FeeSumExceedsCap)
+            );
+
+            // Negative fee.
+            assert_eq!(
+                verify_transaction_preconditions(&env, &ops, &signers, 100, -1, 500),
+                Err(ContractError::InvalidAmount)
+            );
+
+            // Fee larger than the total.
+            assert_eq!(
+                verify_transaction_preconditions(&env, &ops, &signers, 100, 201, 500),
+                Err(ContractError::InvalidAmount)
+            );
+
+            // Insufficient balance.
+            assert_eq!(
+                verify_transaction_preconditions(&env, &ops, &signers, 100, 2, 199),
+                Err(ContractError::InsufficientBalance)
+            );
+            assert_eq!(
+                verify_transaction_preconditions(&env, &ops, &signers, 100, 2, -1),
+                Err(ContractError::InsufficientBalance)
+            );
+        });
+    }
+
+    #[test]
+    fn transaction_state_consistency_verified() {
+        let env = Env::default();
+        let ops = tx_ops(&env, &[50, 75]);
+        assert_eq!(verify_transaction_state(&ops, 125, 3), Ok(()));
+        assert_eq!(verify_transaction_state(&ops, 125, 0), Ok(()));
+        assert_eq!(verify_transaction_state(&ops, 125, 125), Ok(()));
+
+        // Recorded total disagrees with the operations.
+        assert_eq!(
+            verify_transaction_state(&ops, 124, 3),
+            Err(ContractError::InvalidAmount)
+        );
+        // Fee exceeds the total or is negative.
+        assert_eq!(
+            verify_transaction_state(&ops, 125, 126),
+            Err(ContractError::InvalidAmount)
+        );
+        assert_eq!(
+            verify_transaction_state(&ops, 125, -1),
+            Err(ContractError::InvalidAmount)
+        );
+
+        // Overflow while summing is caught.
+        let overflow = tx_ops(&env, &[i128::MAX, 1]);
+        assert_eq!(
+            verify_transaction_state(&overflow, i128::MAX, 0),
+            Err(ContractError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn transaction_fee_computation_guards_overflow() {
+        assert_eq!(checked_transaction_fee(10_000, 100), Ok(100));
+        assert_eq!(checked_transaction_fee(0, 100), Ok(0));
+        assert_eq!(checked_transaction_fee(10_000, 10_000), Ok(10_000));
+        assert_eq!(
+            checked_transaction_fee(-1, 100),
+            Err(ContractError::InvalidAmount)
+        );
+        assert_eq!(
+            checked_transaction_fee(10_000, 10_001),
+            Err(ContractError::InvalidAmount)
+        );
+        assert_eq!(
+            checked_transaction_fee(i128::MAX, 10_000),
+            Err(ContractError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn transaction_guard_prevents_reentrancy() {
+        let env = Env::default();
+        let contract_id = env.register(crate::SplitContract, ());
+        env.as_contract(&contract_id, || {
+            assert!(!is_transaction_in_flight(&env, 42));
+            let result: Result<u32, ContractError> = with_transaction_guard(&env, 42, || {
+                assert!(is_transaction_in_flight(&env, 42));
+                // Re-entering the same transaction id is rejected.
+                assert_eq!(
+                    enter_transaction(&env, 42),
+                    Err(ContractError::ReentrancyDetected)
+                );
+                Ok(7)
+            });
+            assert_eq!(result, Ok(7));
+            // Guard is cleared after the closure returns, even on error.
+            assert!(!is_transaction_in_flight(&env, 42));
+
+            let failed: Result<(), ContractError> = with_transaction_guard(&env, 43, || {
+                Err(ContractError::InvalidAmount)
+            });
+            assert_eq!(failed, Err(ContractError::InvalidAmount));
+            assert!(!is_transaction_in_flight(&env, 43));
+        });
     }
 }

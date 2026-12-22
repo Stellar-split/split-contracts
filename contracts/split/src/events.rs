@@ -2727,8 +2727,200 @@ pub fn role_assigned(env: &Env, user: &Address, role: &Role, assigner: &Address)
 
 pub fn permission_checked(env: &Env, user: &Address, allowed: bool) {}
 
+// ---------------------------------------------------------------------------
+// Issue #1332: Access control events
+// ---------------------------------------------------------------------------
+
+/// Issue #1332: Emitted when an admin grants a role to an address.
+/// Topics: (split, ac_grant, grantee)
+/// Data: (role, admin)
+pub fn access_role_granted(env: &Env, grantee: &Address, role: &Role, admin: &Address) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("ac_grant"), grantee.clone()),
+        (role.clone(), admin.clone()),
+    );
+}
+
+/// Issue #1332: Emitted when an admin revokes a role from an address.
+/// Topics: (split, ac_revoke, grantee)
+/// Data: (role, admin)
+pub fn access_role_revoked(env: &Env, grantee: &Address, role: &Role, admin: &Address) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("ac_revoke"), grantee.clone()),
+        (role.clone(), admin.clone()),
+    );
+}
+
+/// Issue #1332: Emitted when an access-control check denies an operation.
+/// Topics: (split, ac_deny, actor)
+/// Data: (action, role, ledger)
+pub fn access_permission_denied(
+    env: &Env,
+    actor: &Address,
+    action: &Symbol,
+    role: &Role,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("ac_deny"), actor.clone()),
+        (action.clone(), role.clone(), env.ledger().sequence()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1334: Rate limiting events
+// ---------------------------------------------------------------------------
+
+/// Issue #1334: Emitted when an operation is rejected for exceeding its rate limit.
+/// Topics: (split, rl_exceed, actor)
+/// Data: (action, limit, window_secs, ledger)
+pub fn rate_limit_exceeded(
+    env: &Env,
+    actor: &Address,
+    action: &Symbol,
+    limit: u32,
+    window_secs: u64,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("rl_exceed"), actor.clone()),
+        (action.clone(), limit, window_secs, env.ledger().sequence()),
+    );
+}
+
+/// Issue #1334: Emitted when an operation is throttled (delayed) rather than rejected.
+/// Topics: (split, rl_throt, actor)
+/// Data: (action, retry_after_secs, ledger)
+pub fn rate_limit_throttled(
+    env: &Env,
+    actor: &Address,
+    action: &Symbol,
+    retry_after_secs: u64,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("rl_throt"), actor.clone()),
+        (action.clone(), retry_after_secs, env.ledger().sequence()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1335: State validation events
+// ---------------------------------------------------------------------------
+
+/// Issue #1335: Emitted when a state validation check fails.
+/// Topics: (split, sv_fail, invoice_id)
+/// Data: (check, detail, ledger)
+pub fn state_validation_failed(
+    env: &Env,
+    invoice_id: u64,
+    check: &Symbol,
+    detail: i128,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("sv_fail"), invoice_id),
+        (check.clone(), detail, env.ledger().sequence()),
+    );
+}
+
+/// Issue #1335: Emitted when an invalid state is recovered to a consistent state.
+/// Topics: (split, sv_recov, invoice_id)
+/// Data: (check, recovered_to, ledger)
+pub fn state_recovered(
+    env: &Env,
+    invoice_id: u64,
+    check: &Symbol,
+    recovered_to: &Symbol,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("sv_recov"), invoice_id),
+        (check.clone(), recovered_to.clone(), env.ledger().sequence()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1336: Transaction validation events
+// ---------------------------------------------------------------------------
+
+/// Issue #1336: Emitted when transaction-level validation rejects an operation.
+/// Topics: (split, tx_fail, actor)
+/// Data: (check, detail, ledger)
+pub fn transaction_validation_failed(
+    env: &Env,
+    actor: &Address,
+    check: &Symbol,
+    detail: i128,
+) {
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("tx_fail"), actor.clone()),
+        (check.clone(), detail, env.ledger().sequence()),
+    );
+}
+
 pub fn cache_set(env: &Env, key: &Symbol, value_size: u64) {}
 
 pub fn cache_invalidated(env: &Env, key: &Symbol) {}
 
 pub fn cache_warmed(env: &Env, count: u32) {}
+
+// ---------------------------------------------------------------------------
+// Issue #1293: Governance and voting events
+// ---------------------------------------------------------------------------
+
+/// Issue #1293: Emitted when a governance proposal is created.
+/// Topics: (split, prop_crt, proposal_id)
+/// Data: (proposer, title, voting_ends_at, event_seq)
+pub fn proposal_created(
+    env: &Env,
+    proposal_id: u64,
+    proposer: &Address,
+    title: &String,
+    voting_ends_at: u64,
+) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("prop_crt"), proposal_id),
+        (proposer.clone(), title.clone(), voting_ends_at, event_seq),
+    );
+}
+
+/// Issue #1293: Emitted when a vote is cast on a governance proposal.
+/// Topics: (split, vote_cast, proposal_id)
+/// Data: (voter, support, weight, event_seq)
+pub fn vote_cast(
+    env: &Env,
+    proposal_id: u64,
+    voter: &Address,
+    support: bool,
+    weight: i128,
+) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("vote_cast"), proposal_id),
+        (voter.clone(), support, weight, event_seq),
+    );
+}
+
+/// Issue #1293: Emitted when a governance proposal's status changes.
+/// Topics: (split, prop_sts, proposal_id)
+/// Data: (old_status, new_status, event_seq)
+pub fn proposal_status_changed(
+    env: &Env,
+    proposal_id: u64,
+    old_status: &Symbol,
+    new_status: &Symbol,
+) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("prop_sts"), proposal_id),
+        (old_status.clone(), new_status.clone(), event_seq),
+    );
+}
+
+/// Issue #1293: Emitted when a governance proposal is executed.
+/// Topics: (split, prop_exec, proposal_id)
+/// Data: (executor, event_seq)
+pub fn proposal_executed(env: &Env, proposal_id: u64, executor: &Address) {
+    let event_seq = next_seq(env, proposal_id);
+    env.events().publish(
+        (symbol_short!("split"), symbol_short!("prop_exec"), proposal_id),
+        (executor.clone(), event_seq),
+    );
+}
