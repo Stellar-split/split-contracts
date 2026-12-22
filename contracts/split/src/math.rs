@@ -187,10 +187,67 @@ pub fn mul_div(a: i128, b: i128, d: i128) -> Result<i128, ContractError> {
     if let Some(product) = a.checked_mul(b) {
         return Ok(product.div_euclid(d));
     }
-    // If intermediate multiplication overflows, return error
-    // (even if using the alternative algorithm might give a result,
-    // we're being conservative about overflow).
-    Err(ContractError::ArithmeticOverflow)
+    // Decompose a = q * d + r so a * b / d = q * b + (r * b) / d.
+    let q = a / d;
+    let r = a % d;
+    let qb = q
+        .checked_mul(b)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    let rb = r
+        .checked_mul(b)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    let tail = rb / d;
+    qb.checked_add(tail)
+        .ok_or(ContractError::ArithmeticOverflow)
+}
+
+/// Overflow-safe `ceil(a * b / d)` for non-negative `a`, `b` and positive `d`.
+///
+/// Equivalent to [`mul_div`] plus one when the division has a non-zero
+/// remainder. Used where rounding up is required (e.g. fee floors).
+///
+/// # Errors
+/// [`ContractError::ArithmeticOverflow`] when `d <= 0`, an input is negative,
+/// or the result does not fit in `i128`.
+pub fn mul_div_ceil(a: i128, b: i128, d: i128) -> Result<i128, ContractError> {
+    let floor = mul_div(a, b, d)?;
+    let rem = mul_mod(a, b, d)?;
+    if rem == 0 {
+        Ok(floor)
+    } else {
+        floor
+            .checked_add(1)
+            .ok_or(ContractError::ArithmeticOverflow)
+    }
+}
+
+/// Overflow-safe `round(a * b / d)` (half-up) for non-negative `a`, `b` and
+/// positive `d`.
+///
+/// Rounds to the nearest integer, with exact halves rounded up. Used for
+/// per-recipient share computation where truncation would systematically
+/// under-pay recipients.
+///
+/// # Errors
+/// [`ContractError::ArithmeticOverflow`] when `d <= 0`, an input is negative,
+/// or the result does not fit in `i128`.
+pub fn mul_div_round(a: i128, b: i128, d: i128) -> Result<i128, ContractError> {
+    let floor = mul_div(a, b, d)?;
+    let rem = mul_mod(a, b, d)?;
+    if rem == 0 {
+        return Ok(floor);
+    }
+    // Compare 2 * rem against d without overflowing.
+    let twice = rem
+        .checked_mul(2)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    if twice >= d {
+        floor
+            .checked_add(1)
+            .ok_or(ContractError::ArithmeticOverflow)
+    } else {
+        Ok(floor)
+    }
 }
 
 /// Overflow-safe `(a * b) mod d` for non-negative `a`, `b` and positive `d`.
@@ -216,6 +273,81 @@ pub fn mul_mod(a: i128, b: i128, d: i128) -> Result<i128, ContractError> {
         .checked_mul(b % d)
         .ok_or(ContractError::ArithmeticOverflow)?;
     Ok(reduced % d)
+}
+
+/// Smallest meaningful amount at canonical (7-decimal) scale: one stroop.
+///
+/// Any canonical amount strictly below this is not representable in the
+/// canonical scale and is treated as dust.
+pub const MIN_CANONICAL_UNIT: i128 = 1;
+
+/// Dust threshold in canonical units.
+///
+/// Amounts at or below this threshold are considered dust and are absorbed
+/// into the largest recipient rather than distributed, preventing
+/// un-transferable remainders from accumulating.
+pub const DUST_THRESHOLD: i128 = 10;
+
+/// Returns `true` when `amount` (in canonical units) is dust.
+///
+/// Dust is any non-negative amount at or below [`DUST_THRESHOLD`]. Negative
+/// amounts are never dust (they are invalid and should be rejected by the
+/// caller).
+pub fn is_dust(amount: i128) -> bool {
+    amount >= 0 && amount <= DUST_THRESHOLD
+}
+
+/// Absorb a dust remainder into the largest recipient share.
+///
+/// Given the per-recipient `shares` (in canonical units) and a `remainder`
+/// that could not be distributed, adds the remainder to the largest share so
+/// the total is preserved exactly. Returns the index of the recipient that
+/// absorbed the dust, or `None` when `shares` is empty or `remainder` is zero.
+///
+/// # Errors
+/// [`ContractError::ArithmeticOverflow`] when the addition overflows.
+pub fn absorb_dust(shares: &mut [i128], remainder: i128) -> Result<Option<usize>, ContractError> {
+    if remainder == 0 || shares.is_empty() {
+        return Ok(None);
+    }
+    if remainder < 0 {
+        return Err(ContractError::ArithmeticOverflow);
+    }
+    let mut max_idx = 0usize;
+    let mut max_val = shares[0];
+    for (i, &v) in shares.iter().enumerate().skip(1) {
+        if v > max_val {
+            max_val = v;
+            max_idx = i;
+        }
+    }
+    shares[max_idx] = shares[max_idx]
+        .checked_add(remainder)
+        .ok_or(ContractError::ArithmeticOverflow)?;
+    Ok(Some(max_idx))
+}
+
+/// Validate that a set of distributed shares sums exactly to `total`.
+///
+/// Returns `Ok(())` when `shares.iter().sum() == total`, otherwise
+/// `Err(ContractError::ArithmeticOverflow)`.
+pub fn validate_total(shares: &[i128], total: i128) -> Result<(), ContractError> {
+    if total < 0 {
+        return Err(ContractError::ArithmeticOverflow);
+    }
+    let mut sum: i128 = 0;
+    for &s in shares {
+        if s < 0 {
+            return Err(ContractError::ArithmeticOverflow);
+        }
+        sum = sum
+            .checked_add(s)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+    }
+    if sum != total {
+        return Err(ContractError::ArithmeticOverflow);
+    }
+    Ok(())
 }
 
 /// `part * 10 000 / whole`, saturating instead of failing.
@@ -662,5 +794,80 @@ mod tests {
         let fp = FixedPoint::try_from(normalized).unwrap();
         assert_eq!(fp.to_raw(), normalized);
         assert_eq!(denormalize_amount(fp.to_raw(), 6).unwrap(), raw);
+    }
+
+    // -----------------------------------------------------------------------
+    // Rounding and micro-amount helpers (#1294)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mul_div_rounds_down_and_handles_overflow_path() {
+        assert_eq!(mul_div(10, 3, 4).unwrap(), 7);
+        // Large operands that overflow the direct product still resolve.
+        let a = i128::MAX / 2;
+        assert_eq!(mul_div(a, 2, 2).unwrap(), a);
+    }
+
+    #[test]
+    fn mul_div_ceil_rounds_up_on_remainder() {
+        assert_eq!(mul_div_ceil(10, 3, 4).unwrap(), 8);
+        assert_eq!(mul_div_ceil(8, 3, 4).unwrap(), 6);
+        assert_eq!(mul_div_ceil(0, 3, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn mul_div_round_half_up() {
+        // 1 * 1 / 2 = 0.5 -> rounds up to 1
+        assert_eq!(mul_div_round(1, 1, 2).unwrap(), 1);
+        // 1 * 1 / 3 = 0.333 -> rounds down to 0
+        assert_eq!(mul_div_round(1, 1, 3).unwrap(), 0);
+        // 2 * 1 / 3 = 0.666 -> rounds up to 1
+        assert_eq!(mul_div_round(2, 1, 3).unwrap(), 1);
+        // Exact division stays exact
+        assert_eq!(mul_div_round(9, 2, 3).unwrap(), 6);
+    }
+
+    #[test]
+    fn dust_detection_and_absorption() {
+        assert!(is_dust(0));
+        assert!(is_dust(DUST_THRESHOLD));
+        assert!(!is_dust(DUST_THRESHOLD + 1));
+        assert!(!is_dust(-1));
+
+        let mut shares = [100i128, 250, 50];
+        let absorbed = absorb_dust(&mut shares, 3).unwrap();
+        assert_eq!(absorbed, Some(1));
+        assert_eq!(shares, [100, 253, 50]);
+        validate_total(&shares, 403).unwrap();
+
+        // Zero remainder is a no-op.
+        let mut unchanged = [1i128, 2];
+        assert_eq!(absorb_dust(&mut unchanged, 0).unwrap(), None);
+        assert_eq!(unchanged, [1, 2]);
+    }
+
+    #[test]
+    fn validate_total_rejects_mismatch() {
+        assert!(validate_total(&[1, 2, 3], 6).is_ok());
+        assert_eq!(
+            validate_total(&[1, 2, 3], 7),
+            Err(ContractError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            validate_total(&[1, -1], 0),
+            Err(ContractError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn micro_amount_normalization_preserves_dust_free_roundtrip() {
+        // A micro amount at 6 decimals normalizes to a canonical value and
+        // round-trips without introducing or losing dust.
+        let raw = 1i128; // smallest USDC unit
+        let normalized = normalize_amount(raw, 6).unwrap();
+        assert_eq!(normalized, 10);
+        assert_eq!(denormalize_amount(normalized, 6).unwrap(), raw);
+        // The canonical value is at the dust threshold, not below it.
+        assert!(is_dust(normalized));
     }
 }

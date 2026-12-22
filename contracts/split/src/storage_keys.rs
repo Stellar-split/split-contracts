@@ -372,21 +372,45 @@ pub enum CompoundKey {
     UsedSignatureNonce(u64, Address),
     /// Issue #948: Per-(invoice, recipient) paid flag.
     RecipientPaid(u64, Address),
-    /// Issue #1321: Search index posting entry for a `(term, invoice_id)`
-    /// pair, mapping a tokenised search term to the invoice that contains it.
-    SearchPosting(Symbol, u64),
-    /// Issue #1321: Per-`(creator, term)` search posting entry, used to scope
-    /// term lookups to a single creator.
-    CreatorSearchPosting(Address, Symbol),
-    /// Issue #1323: Per-`(invoice, attempt)` retry attempt record, capturing
-    /// the outcome and backoff applied for a single retry attempt.
-    RetryAttempt(u64, u32),
-    /// Issue #1324: Per-`(invoice, batch)` aggregation batch record, holding
-    /// the payments folded into one aggregation batch.
-    AggregationBatch(u64, u64),
-    /// Issue #1325: Per-`(schedule, execution)` schedule execution record,
-    /// tracking each triggered run of a payment schedule.
-    ScheduleExecution(u64, u64),
+    /// Issue #1293: Per-proposal vote record, keyed by `(proposal_id, voter)`.
+    ProposalVote(u64, Address),
+    /// Issue #1293: Per-proposal voter receipt / weight snapshot.
+    ProposalVoterRecord(u64, Address),
+}
+
+// ---------------------------------------------------------------------------
+// Enum 5 — Persistent-tier governance keys (issue #1293)
+// ---------------------------------------------------------------------------
+
+/// Governance proposal and voting keys stored in **persistent** storage.
+///
+/// Split into its own enum because the other persistent enums are already
+/// close to Soroban's 50-variant XDR limit. As with the other enums, always
+/// **append** new variants at the end and never reorder or remove existing
+/// ones.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GovernanceKey {
+    /// Full proposal record for `proposal_id`.
+    Proposal(u64),
+    /// Vote tally (for/against/abstain) for `proposal_id`.
+    ProposalTally(u64),
+    /// Execution / enforcement status for `proposal_id`.
+    ProposalStatus(u64),
+    /// Ledger at which voting closes for `proposal_id`.
+    ProposalDeadline(u64),
+    /// Ledger at which the proposal was created.
+    ProposalCreatedAt(u64),
+    /// List of voters that participated in `proposal_id`.
+    ProposalVoters(u64),
+    /// Per-proposal vote weight snapshot for a single voter.
+    ProposalVoteWeight(u64, Address),
+    /// Per-voter aggregate governance record (voting power, history).
+    VoterRecord(Address),
+    /// Per-voter participation counter.
+    VoterParticipation(Address),
+    /// Per-voter delegated voting power.
+    VoterDelegatedPower(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +552,10 @@ mod tests {
         v.to_xdr(env)
     }
     fn xdr_ck(env: &Env, k: &CompoundKey) -> soroban_sdk::Bytes {
+        let v: soroban_sdk::Val = k.clone().into_val(env);
+        v.to_xdr(env)
+    }
+    fn xdr_gk(env: &Env, k: &GovernanceKey) -> soroban_sdk::Bytes {
         let v: soroban_sdk::Val = k.clone().into_val(env);
         v.to_xdr(env)
     }
@@ -819,11 +847,8 @@ mod tests {
             CompoundKey::Delegation(id, addr.clone()),
             CompoundKey::PayerCooldown(id, addr.clone()),
             CompoundKey::UsedSignatureNonce(id, addr.clone()),
-            CompoundKey::SearchPosting(term, id),
-            CompoundKey::CreatorSearchPosting(addr.clone(), term),
-            CompoundKey::RetryAttempt(id, 0),
-            CompoundKey::AggregationBatch(id, 0),
-            CompoundKey::ScheduleExecution(id, 0),
+            CompoundKey::ProposalVote(id, addr.clone()),
+            CompoundKey::ProposalVoterRecord(id, addr.clone()),
         ];
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
@@ -837,4 +862,278 @@ mod tests {
     }
 
     #[test]
-    fn new_fe
+    fn governance_keys_differ_by_variant() {
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        let id = 1u64;
+        let keys: &[GovernanceKey] = &[
+            GovernanceKey::Proposal(id),
+            GovernanceKey::ProposalTally(id),
+            GovernanceKey::ProposalStatus(id),
+            GovernanceKey::ProposalDeadline(id),
+            GovernanceKey::ProposalCreatedAt(id),
+            GovernanceKey::ProposalVoters(id),
+            GovernanceKey::ProposalVoteWeight(id, addr.clone()),
+            GovernanceKey::VoterRecord(addr.clone()),
+            GovernanceKey::VoterParticipation(addr.clone()),
+            GovernanceKey::VoterDelegatedPower(addr.clone()),
+        ];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(
+                    xdr_gk(&env, &keys[i]),
+                    xdr_gk(&env, &keys[j]),
+                    "GovernanceKey {i} and {j} collide"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn governance_key_helpers_match_direct_construction() {
+        let env = Env::default();
+        let addr = soroban_sdk::Address::generate(&env);
+        let id = 7u64;
+
+        assert_eq!(governance_proposal_key(id), GovernanceKey::Proposal(id));
+        assert_eq!(governance_tally_key(id), GovernanceKey::ProposalTally(id));
+        assert_eq!(governance_status_key(id), GovernanceKey::ProposalStatus(id));
+        assert_eq!(
+            governance_deadline_key(id),
+            GovernanceKey::ProposalDeadline(id)
+        );
+        assert_eq!(
+            governance_created_at_key(id),
+            GovernanceKey::ProposalCreatedAt(id)
+        );
+        assert_eq!(governance_voters_key(id), GovernanceKey::ProposalVoters(id));
+        assert_eq!(
+            governance_vote_weight_key(id, addr.clone()),
+            GovernanceKey::ProposalVoteWeight(id, addr.clone())
+        );
+        assert_eq!(
+            governance_voter_record_key(addr.clone()),
+            GovernanceKey::VoterRecord(addr.clone())
+        );
+        assert_eq!(
+            governance_voter_participation_key(addr.clone()),
+            GovernanceKey::VoterParticipation(addr.clone())
+        );
+        assert_eq!(
+            governance_voter_delegated_power_key(addr.clone()),
+            GovernanceKey::VoterDelegatedPower(addr.clone())
+        );
+        assert_eq!(
+            governance_proposal_vote_key(id, addr.clone()),
+            CompoundKey::ProposalVote(id, addr.clone())
+        );
+        assert_eq!(
+            governance_proposal_voter_record_key(id, addr.clone()),
+            CompoundKey::ProposalVoterRecord(id, addr.clone())
+        );
+
+        // Proposal-scoped keys must differ across proposal ids.
+        assert_ne!(
+            xdr_gk(&env, &governance_proposal_key(1)),
+            xdr_gk(&env, &governance_proposal_key(2))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #559: Creator Revenue Share
+// ---------------------------------------------------------------------------
+
+/// Creator fee in basis points stored at invoice creation — persistent storage.
+/// Key: (Symbol, u64) → u32
+#[allow(dead_code)]
+#[inline(always)]
+pub fn creator_fee_bps_key(invoice_id: u64) -> (Symbol, u64) {
+    (PREFIX_CREATOR_FEE_BPS, invoice_id)
+}
+
+/// Set of allowed payment tokens — persistent storage.
+/// Key: Symbol → Vec<Address>
+#[inline(always)]
+pub fn allowed_tokens_key() -> Symbol {
+    PREFIX_ALLOWED_TOKENS
+}
+
+// ---------------------------------------------------------------------------
+// Issue #560: Creator Migration
+// ---------------------------------------------------------------------------
+
+/// Pending successor creator address — persistent storage.
+/// Key: (Symbol, u64) → Address
+#[allow(dead_code)]
+#[inline(always)]
+pub fn pending_creator_key(invoice_id: u64) -> (Symbol, u64) {
+    (PREFIX_PENDING_CREATOR, invoice_id)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #562: Soft-Delete with Tombstone
+// ---------------------------------------------------------------------------
+
+/// Tombstone record for soft-deleted invoices — persistent storage.
+/// Key: (Symbol, u64) → Tombstone
+#[allow(dead_code)]
+#[inline(always)]
+pub fn tombstone_key(invoice_id: u64) -> (Symbol, u64) {
+    (PREFIX_TOMBSTONE, invoice_id)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #708: Per-invoice event sequence counter (typed key)
+// ---------------------------------------------------------------------------
+
+/// Per-invoice event sequence counter — temporary storage.
+///
+/// Returns the [`InvoiceKey::EvSeq`] variant for `invoice_id`, replacing the
+/// old inline `(symbol_short!("ev_seq"), invoice_id)` tuple.
+///
+/// Issue #943: the variant is constructed directly (no intermediate tuple or
+/// `Symbol` allocation), so this is a single-field enum wrap.
+#[inline(always)]
+pub fn ev_seq_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::EvSeq(invoice_id)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #948: Incremental state update keys
+// ---------------------------------------------------------------------------
+
+/// Per-invoice funded amount — persistent storage.
+///
+/// Written on its own when funding changes, so the full invoice entry does
+/// not need to be rewritten (issue #948).
+pub fn funded_amount_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::FundedAmount(invoice_id)
+}
+
+/// Per-invoice released amount — persistent storage.
+pub fn released_amount_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::ReleasedAmount(invoice_id)
+}
+
+/// Per-invoice refunded amount — persistent storage.
+pub fn refunded_amount_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::RefundedAmount(invoice_id)
+}
+
+/// Per-invoice status discriminant — persistent storage.
+pub fn status_field_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::StatusField(invoice_id)
+}
+
+/// Per-invoice recipient count — persistent storage.
+pub fn recipient_count_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::RecipientCount(invoice_id)
+}
+
+/// Per-invoice paid-recipient count — persistent storage.
+pub fn paid_count_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::PaidCount(invoice_id)
+}
+
+/// Per-invoice last-modified ledger — persistent storage.
+pub fn last_modified_ledger_key(invoice_id: u64) -> InvoiceKey {
+    InvoiceKey::LastModifiedLedger(invoice_id)
+}
+
+/// Per-(invoice, recipient) paid flag — persistent storage.
+///
+/// Lets a single payout mark one recipient paid without rewriting the whole
+/// `PaidFlags` vector (issue #948).
+pub fn recipient_paid_key(invoice_id: u64, recipient: Address) -> CompoundKey {
+    CompoundKey::RecipientPaid(invoice_id, recipient)
+}
+
+/// Per-address running total — persistent storage.
+pub fn address_total_key(address: Address) -> AddressKey {
+    AddressKey::AddressTotal(address)
+}
+
+/// Per-address last-activity ledger — persistent storage.
+pub fn address_last_active_key(address: Address) -> AddressKey {
+    AddressKey::AddressLastActive(address)
+}
+
+/// Contract-wide incremental state version — instance storage.
+///
+/// Bumped on every incremental write so readers can detect stale views
+/// without re-reading the full entry (issue #948).
+pub fn state_version_key() -> StorageKey {
+    StorageKey::StateVersion
+}
+
+/// Bitmask of dirty per-field flags for the pending incremental flush —
+/// instance storage (issue #948).
+pub fn dirty_field_mask_key() -> StorageKey {
+    StorageKey::DirtyFieldMask
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1293: Governance key helpers
+// ---------------------------------------------------------------------------
+
+/// Governance proposal record — persistent storage.
+pub fn governance_proposal_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::Proposal(proposal_id)
+}
+
+/// Governance proposal tally — persistent storage.
+pub fn governance_tally_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalTally(proposal_id)
+}
+
+/// Governance proposal status — persistent storage.
+pub fn governance_status_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalStatus(proposal_id)
+}
+
+/// Governance proposal voting deadline — persistent storage.
+pub fn governance_deadline_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalDeadline(proposal_id)
+}
+
+/// Governance proposal creation ledger — persistent storage.
+pub fn governance_created_at_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalCreatedAt(proposal_id)
+}
+
+/// Governance proposal voter list — persistent storage.
+pub fn governance_voters_key(proposal_id: u64) -> GovernanceKey {
+    GovernanceKey::ProposalVoters(proposal_id)
+}
+
+/// Per-proposal vote weight snapshot for a voter — persistent storage.
+pub fn governance_vote_weight_key(proposal_id: u64, voter: Address) -> GovernanceKey {
+    GovernanceKey::ProposalVoteWeight(proposal_id, voter)
+}
+
+/// Per-voter governance record — persistent storage.
+pub fn governance_voter_record_key(voter: Address) -> GovernanceKey {
+    GovernanceKey::VoterRecord(voter)
+}
+
+/// Per-voter participation counter — persistent storage.
+pub fn governance_voter_participation_key(voter: Address) -> GovernanceKey {
+    GovernanceKey::VoterParticipation(voter)
+}
+
+/// Per-voter delegated voting power — persistent storage.
+pub fn governance_voter_delegated_power_key(voter: Address) -> GovernanceKey {
+    GovernanceKey::VoterDelegatedPower(voter)
+}
+
+/// Per-proposal vote record keyed by `(proposal_id, voter)` — persistent storage.
+pub fn governance_proposal_vote_key(proposal_id: u64, voter: Address) -> CompoundKey {
+    CompoundKey::ProposalVote(proposal_id, voter)
+}
+
+/// Per-proposal voter receipt keyed by `(proposal_id, voter)` — persistent storage.
+pub fn governance_proposal_voter_record_key(proposal_id: u64, voter: Address) -> CompoundKey {
+    CompoundKey::ProposalVoterRecord(proposal_id, voter)
+}
+

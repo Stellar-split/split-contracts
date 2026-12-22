@@ -189,28 +189,24 @@ pub enum ContractError {
     NoPendingProposal = 84,
     /// Caller has already approved the pending change proposal.
     ProposalAlreadyApproved = 85,
-    /// Issue #1321: Search pagination parameters are invalid (e.g. zero page size or out-of-range offset).
-    InvalidPagination = 86,
-    /// Issue #1321: The supplied search query is malformed or empty where a query is required.
-    InvalidSearchQuery = 87,
-    /// Issue #1323: A retry was requested before the scheduled backoff delay has elapsed.
-    RetryNotDue = 88,
-    /// Issue #1323: The maximum number of retry attempts for this payment has been exhausted.
-    RetryExhausted = 89,
-    /// Issue #1324: The aggregation batch is already full and cannot accept more entries.
-    BatchFull = 90,
-    /// Issue #1324: An empty batch was supplied where at least one entry is required.
-    EmptyBatch = 91,
-    /// Issue #1324: No aggregate record exists for the requested key.
-    AggregateNotFound = 92,
-    /// Issue #1325: The referenced payment schedule does not exist in storage.
-    ScheduleNotFound = 93,
-    /// Issue #1325: The payment schedule has already been executed.
-    ScheduleAlreadyExecuted = 94,
-    /// Issue #1325: The payment schedule has already been cancelled.
-    ScheduleAlreadyCancelled = 95,
-    /// Issue #1325: The schedule trigger condition is not yet due.
-    TriggerNotDue = 96,
+    /// Issue #1293: The referenced governance proposal does not exist in storage.
+    ProposalNotFound = 86,
+    /// Issue #1293: The governance proposal is not in an active voting state.
+    ProposalNotActive = 87,
+    /// Issue #1293: Voting on the proposal has already closed.
+    VotingClosed = 88,
+    /// Issue #1293: The caller has already cast a vote on this proposal.
+    AlreadyVoted = 89,
+    /// Issue #1293: The proposal did not reach the required quorum.
+    QuorumNotMet = 90,
+    /// Issue #1293: The proposal did not pass and cannot be executed.
+    ProposalNotPassed = 91,
+    /// Issue #1293: The proposal has already been executed.
+    ProposalAlreadyExecuted = 92,
+    /// Issue #1294: A payment amount is below the minimum distributable unit (dust).
+    DustAmount = 93,
+    /// Issue #1294: The distribution total does not match the expected invoice total.
+    InvalidDistributionTotal = 94,
 }
 
 /// Issue #952: Human-readable, actionable recovery suggestions for every
@@ -482,38 +478,32 @@ pub mod recovery {
             ContractError::ProposalAlreadyApproved => {
                 "Caller has already approved this proposal; wait for other collaborators to approve."
             }
-            ContractError::InvalidPagination => {
-                "Supply a positive page size and an offset within the result set bounds."
+            ContractError::ProposalNotFound => {
+                "Verify the governance proposal id exists; create the proposal first."
             }
-            ContractError::InvalidSearchQuery => {
-                "Provide a non-empty, well-formed search query before retrying."
+            ContractError::ProposalNotActive => {
+                "The proposal is not open for voting; check its status before voting."
             }
-            ContractError::RetryNotDue => {
-                "The retry backoff delay has not elapsed yet; wait until the scheduled retry time."
+            ContractError::VotingClosed => {
+                "The voting window for this proposal has closed; no further votes are accepted."
             }
-            ContractError::RetryExhausted => {
-                "All retry attempts have been used; escalate the failure or start a new payment."
+            ContractError::AlreadyVoted => {
+                "The caller has already voted on this proposal; each voter may vote once."
             }
-            ContractError::BatchFull => {
-                "The aggregation batch is full; flush it or start a new batch before adding entries."
+            ContractError::QuorumNotMet => {
+                "The proposal did not reach the required quorum; collect more votes before execution."
             }
-            ContractError::EmptyBatch => {
-                "Provide at least one entry in the aggregation batch."
+            ContractError::ProposalNotPassed => {
+                "The proposal did not pass; it cannot be executed."
             }
-            ContractError::AggregateNotFound => {
-                "No aggregate exists for this key; record at least one entry before retrieving it."
+            ContractError::ProposalAlreadyExecuted => {
+                "This proposal has already been executed; do not retry execution."
             }
-            ContractError::ScheduleNotFound => {
-                "Verify the schedule id exists; create the schedule before operating on it."
+            ContractError::DustAmount => {
+                "Increase the amount above the minimum distributable unit; dust amounts are rejected."
             }
-            ContractError::ScheduleAlreadyExecuted => {
-                "This schedule has already been executed and cannot be run again."
-            }
-            ContractError::ScheduleAlreadyCancelled => {
-                "This schedule has already been cancelled and cannot be modified."
-            }
-            ContractError::TriggerNotDue => {
-                "The schedule trigger condition is not yet met; wait until it becomes due."
+            ContractError::InvalidDistributionTotal => {
+                "Ensure the distribution amounts sum exactly to the expected invoice total."
             }
         }
     }

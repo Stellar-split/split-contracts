@@ -210,6 +210,8 @@ mod ml_prediction;
 mod business_hooks;
 // Issue #1289: Ecosystem protocol registry, standard compliance and version compatibility.
 mod ecosystem_registry;
+// Issue #1293: Governance framework with proposals, voting and enforcement.
+pub mod governance;
 
 // Issue #1011: Enhanced emergency pause mechanism.
 pub mod emergency_pause;
@@ -21581,5 +21583,89 @@ impl SplitContract {
     /// Stats, rules, metric values and recent alerts in one read.
     pub fn get_monitoring_dashboard(env: Env) -> monitoring::MonitoringDashboard {
         monitoring::dashboard(&env)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1293: Governance and voting mechanisms
+// ---------------------------------------------------------------------------
+#[contractimpl]
+impl SplitContract {
+    /// Create a new governance proposal. Requires the proposer's auth.
+    pub fn create_proposal(
+        env: Env,
+        proposer: Address,
+        title: Symbol,
+        description: Symbol,
+        voting_start: u64,
+        voting_end: u64,
+        quorum_bps: u32,
+        approval_bps: u32,
+    ) -> u64 {
+        require_not_paused(&env);
+        proposer.require_auth();
+        governance::create_proposal(
+            &env,
+            &proposer,
+            title,
+            description,
+            voting_start,
+            voting_end,
+            quorum_bps,
+            approval_bps,
+        )
+        .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Cast a vote on an active proposal. Requires the voter's auth.
+    pub fn cast_vote(
+        env: Env,
+        voter: Address,
+        proposal_id: u64,
+        support: bool,
+        weight: i128,
+    ) {
+        require_not_paused(&env);
+        voter.require_auth();
+        governance::cast_vote(&env, &voter, proposal_id, support, weight)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Fetch a proposal by id.
+    pub fn get_proposal(env: Env, proposal_id: u64) -> governance::Proposal {
+        governance::get_proposal(&env, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Fetch the vote record for a voter on a proposal, if any.
+    pub fn get_vote(
+        env: Env,
+        proposal_id: u64,
+        voter: Address,
+    ) -> Option<governance::VoteRecord> {
+        governance::get_vote(&env, proposal_id, &voter)
+    }
+
+    /// Current vote tallies for a proposal.
+    pub fn get_proposal_tally(env: Env, proposal_id: u64) -> governance::ProposalTally {
+        governance::get_tally(&env, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Cancel a proposal. Only the original proposer may cancel.
+    pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        governance::cancel_proposal(&env, &caller, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
+    }
+
+    /// Execute a proposal that has passed its voting window and thresholds.
+    /// Requires the caller's auth; enforcement is recorded on-chain.
+    pub fn execute_proposal(env: Env, caller: Address, proposal_id: u64) {
+        require_not_paused(&env);
+        caller.require_auth();
+        governance::execute_proposal(&env, &caller, proposal_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 }
