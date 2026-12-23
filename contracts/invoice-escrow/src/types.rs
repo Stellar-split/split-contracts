@@ -582,6 +582,20 @@ pub struct ReleaseSchedule {
     pub status: ScheduleStatus,
 }
 
+/// A portion of a funded escrow retained until a post-release checkpoint.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Holdback {
+    /// Portion retained, in basis points of the invoice total (1..=10,000).
+    pub percentage_bps: u32,
+    /// Earliest timestamp at which the retained funds may be released.
+    pub release_at: u64,
+    /// Amount currently retained by the contract.
+    pub amount: i128,
+    /// Whether the retained amount has been released.
+    pub released: bool,
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Compliance reporting types
 // ──────────────────────────────────────────────────────────────────────
