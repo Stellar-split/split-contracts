@@ -6092,9 +6092,24 @@ impl SplitContract {
     /// Issue #521: distribute `total_fee` across configured fee recipients.
     /// If fee recipients are configured, each gets their proportional share; otherwise
     /// the legacy single-treasury behaviour sends the entire fee to `treasury`.
-    fn distribute_fee(env: &Env, total_fee: i128, token_address: &Address, treasury: &Address) {
+    fn distribute_fee(env: &Env, total_fee: i128, token_address: &Address, treasury: &Address, invoice_id: u64) {
         if total_fee <= 0 {
             return;
+        }
+        let mut distributable_fee = total_fee;
+        if let Some(referrer) = env.storage().persistent().get::<_, Address>(&invoice_referrer_key(invoice_id)) {
+            let reward_bps = Self::get_referrer_reward_bps(env.clone());
+            let reward = (total_fee as u128 * reward_bps as u128 / 10_000u128) as i128;
+            if reward > 0 {
+                token::Client::new(env, token_address).transfer(
+                    &env.current_contract_address(), &referrer, &reward,
+                );
+                distributable_fee -= reward;
+                env.events().publish(
+                    (symbol_short!("refrewd"), invoice_id),
+                    (referrer, reward, reward_bps),
+                );
+            }
         }
         let fee_recipients: Vec<FeeSplit> = env
             .storage()
@@ -6114,9 +6129,9 @@ impl SplitContract {
         for i in 0..n {
             let recipient = fee_recipients.get(i).unwrap();
             let share = if i == n - 1 {
-                total_fee - distributed
+                distributable_fee - distributed
             } else {
-                (total_fee as u128 * recipient.basis_points as u128 / 10_000u128) as i128
+                (distributable_fee as u128 * recipient.basis_points as u128 / 10_000u128) as i128
             };
             distributed += share;
             if share > 0 {
@@ -6498,6 +6513,10 @@ impl SplitContract {
 
         // Issue #420: captured before `options` is consumed below; applied to the
         // stored invoice once `_create_invoice_inner` has allocated its id.
+        let referrer = options.referrer.clone();
+        if let Some(address) = &referrer {
+            assert!(address != &creator, "self referral is not allowed");
+        }
         let overfunding_policy = options.ext.overfunding_policy.clone();
         // Captured before `options` is consumed below; applied to the stored
         // invoice once `_create_invoice_inner` has allocated its id.
@@ -6584,6 +6603,12 @@ impl SplitContract {
             options.ext.ratio_denominator,
         );
 
+        if let Some(referrer) = referrer {
+            env.storage().persistent().set(&invoice_referrer_key(id), &referrer);
+            let key = referral_count_key(&referrer);
+            let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage().persistent().set(&key, &count.saturating_add(1));
+        }
         apply_overfunding_policy(&env, id, overfunding_policy);
         apply_cosigner_config(&env, id, cosigners, cosigner_threshold);
         id
@@ -6644,6 +6669,10 @@ impl SplitContract {
         Self::_apply_rate_limit(&env, &creator);
 
         // Issue #420: see `create_invoice` — captured before `options` is consumed.
+        let referrer = options.referrer.clone();
+        if let Some(address) = &referrer {
+            assert!(address != &creator, "self referral is not allowed");
+        }
         let overfunding_policy = options.ext.overfunding_policy.clone();
         // See `create_invoice` — captured before `options` is consumed.
         let cosigners = options.cosigners.clone();
@@ -6730,6 +6759,12 @@ impl SplitContract {
             options.ext.ratio_denominator,
         );
 
+        if let Some(referrer) = referrer {
+            env.storage().persistent().set(&invoice_referrer_key(id), &referrer);
+            let key = referral_count_key(&referrer);
+            let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage().persistent().set(&key, &count.saturating_add(1));
+        }
         apply_overfunding_policy(&env, id, overfunding_policy);
         apply_cosigner_config(&env, id, cosigners, cosigner_threshold);
         id
@@ -11677,7 +11712,7 @@ impl SplitContract {
                 .instance()
                 .get(&treasury_key())
                 .expect("treasury not set");
-            Self::distribute_fee(env, total_fee, &funding_token_for(invoice), &treasury);
+            Self::distribute_fee(env, total_fee, &funding_token_for(invoice), &treasury, invoice_id);
         }
 
         if total_tax > 0 {
@@ -11962,7 +11997,7 @@ impl SplitContract {
                 .instance()
                 .get(&treasury_key())
                 .expect("treasury not set");
-            Self::distribute_fee(&env, total_fee, &invoice.tokens.get(0).expect("no token"), &treasury);
+            Self::distribute_fee(&env, total_fee, &invoice.tokens.get(0).expect("no token"), &treasury, invoice_id);
         }
 
         if total_tax > 0 {
@@ -12388,7 +12423,7 @@ impl SplitContract {
                     .instance()
                     .get(&treasury_key())
                     .expect("treasury not set");
-                Self::distribute_fee(env, total_fee, &funding_token_for(invoice), &treasury);
+                Self::distribute_fee(env, total_fee, &funding_token_for(invoice), &treasury, invoice_id);
             }
 
             let net = distributed - total_tax - total_fee;
@@ -12593,7 +12628,7 @@ impl SplitContract {
                     .instance()
                     .get(&treasury_key())
                     .expect("treasury not set");
-                Self::distribute_fee(env, total_fee, &funding_token_for(invoice), &treasury);
+                Self::distribute_fee(env, total_fee, &funding_token_for(invoice), &treasury, invoice_id);
             }
 
             if total_creator_fee > 0 {
