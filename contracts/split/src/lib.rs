@@ -10,6 +10,8 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
 
+extern crate alloc;
+
 const SHARD_COUNT: u64 = 8;
 /// Issue #936: maximum number of payments a single shard may hold.
 const MAX_PAYMENTS_PER_SHARD: u32 = 1_000;
@@ -106,6 +108,10 @@ mod invoice_compliance_checklist;
 pub mod split_rules;
 mod split_strategies;
 mod escrow_arbitration;
+pub mod escrow_optimization;
+pub mod escrow_milestones;
+pub mod dispute_resolution;
+pub mod dispute_analytics;
 // Issue #1245: deterministic release conditions for escrow-backed invoices.
 pub mod escrow_release_conditions;
 // Issue #1246: timeout and permissionless auto-release policy for escrow.
