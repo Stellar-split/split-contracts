@@ -78,7 +78,7 @@ use types::{
     DisputeStatus, EscrowInvoice, EscrowReleased, EscrowStatus, GlobalStats, InvoiceAuditReport, OracleCondition,
     OracleReading, OracleSource, OptionalApprovalStatus, OptionalDisputeStatus, OptionalRefundReason,
     OptionalScheduleStatus, PriceComparator, PriceData, RefundGrace, RefundGraceStatus,
-    RefundReason, ReleaseSchedule, ScheduleStatus, DisputeEvidence,
+    RefundReason, ReleaseSchedule, ScheduleStatus, DisputeEvidence, Holdback,
 };
 
 // ---------------------------------------------------------------------------
@@ -175,6 +175,11 @@ fn schedule_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("schedule"), id)
 }
 
+/// Persistent storage: optional post-release holdback for an invoice.
+fn holdback_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("holdback"), id)
+}
+
 /// Persistent storage: refund grace configuration for an invoice.
 fn grace_key(id: u64) -> (Symbol, u64) {
     (symbol_short!("grace"), id)
@@ -234,6 +239,8 @@ const SCHEDULE_TTL_BUFFER_LEDGERS: u32 = 17_280;
 
 /// Maximum refund grace period, including admin extensions (30 days).
 const MAX_REFUND_GRACE_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum holdback delay (one year, matching the contract's supported TTL).
+const MAX_HOLDBACK_DELAY_SECS: u64 = 31_536_000;
 /// Maximum audit records retained per invoice.
 const MAX_AUDIT_ENTRIES: u32 = 100;
 
@@ -447,6 +454,18 @@ fn save_schedule(env: &Env, id: u64, schedule: &ReleaseSchedule) {
     storage.extend_ttl(&invoice_key(id), extend_to, extend_to);
 }
 
+fn get_holdback(env: &Env, id: u64) -> Option<Holdback> {
+    env.storage().persistent().get(&holdback_key(id))
+}
+
+fn save_holdback(env: &Env, id: u64, holdback: &Holdback) {
+    let storage = env.storage().persistent();
+    storage.set(&holdback_key(id), holdback);
+    let max_ttl = storage.max_ttl();
+    storage.extend_ttl(&holdback_key(id), max_ttl, max_ttl);
+    storage.extend_ttl(&invoice_key(id), max_ttl, max_ttl);
+}
+
 /// Check every release gate configured on the invoice. Returns `Ok(())`
 /// when the invoice may be released now.
 ///
@@ -560,18 +579,23 @@ fn grace_status(env: &Env, invoice: &EscrowInvoice, grace: &Option<RefundGrace>)
     }
 }
 
-/// Mark the invoice released and transfer `total_amount` to the creator.
+/// Mark the invoice released and transfer the available proceeds to the creator.
 fn execute_release(env: &Env, id: u64, invoice: &mut EscrowInvoice) -> (Address, i128) {
     let total = invoice.total_amount;
     let creator = invoice.creator.clone();
+    let holdback_amount = get_holdback(env, id)
+        .filter(|holdback| !holdback.released)
+        .map(|holdback| holdback.amount)
+        .unwrap_or(0);
     invoice.status = EscrowStatus::Released;
     save_invoice(env, id, invoice);
     append_audit(env, id, symbol_short!("released"), Some(creator.clone()), total);
     let token_client = token::Client::new(env, &invoice.token);
+    let distributable = total.saturating_sub(holdback_amount);
     let fee = get_fee_config(env)
-        .map(|config| fee_for_amount(&config, total).expect("fee overflow"))
+        .map(|config| fee_for_amount(&config, distributable).expect("fee overflow"))
         .unwrap_or(0);
-    let net = total.saturating_sub(fee);
+    let net = distributable.saturating_sub(fee);
     if fee > 0 {
         let config = get_fee_config(env).expect("fee config missing");
         token_client.transfer(&env.current_contract_address(), &config.recipient, &fee);
@@ -583,11 +607,11 @@ fn execute_release(env: &Env, id: u64, invoice: &mut EscrowInvoice) -> (Address,
     if net > 0 {
         token_client.transfer(&env.current_contract_address(), &creator, &net);
     }
-    emit_released(env, id, total);
+    emit_released(env, id, distributable);
 
     let mut stats = get_global_stats(env);
     stats.invoices_released = stats.invoices_released.saturating_add(1);
-    stats.total_released_volume = stats.total_released_volume.saturating_add(total);
+    stats.total_released_volume = stats.total_released_volume.saturating_add(distributable);
     stats.total_fees_collected = stats.total_fees_collected.saturating_add(fee);
     save_global_stats(env, &stats);
 
@@ -597,6 +621,12 @@ fn execute_release(env: &Env, id: u64, invoice: &mut EscrowInvoice) -> (Address,
             env.storage().persistent().set(&schedule_key(id), &schedule);
             emit_schedule_executed(env, id);
         }
+    }
+    if holdback_amount > 0 {
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("holdback"), id),
+            (holdback_amount, get_holdback(env, id).map(|h| h.release_at).unwrap_or(0)),
+        );
     }
     (creator, total)
 }
@@ -2234,6 +2264,89 @@ impl InvoiceEscrowContract {
         emit_schedule_set(&env, invoice_id, &schedule);
         bump_revision(&env, invoice_id, &mut invoice, symbol_short!("sched_set"));
         Ok(schedule)
+    }
+
+    /// Configure a percentage of a fully funded invoice to remain in escrow
+    /// after release, then become claimable by its creator at `release_at`.
+    /// The percentage is expressed in basis points (100 = 1%).
+    pub fn set_holdback(
+        env: Env,
+        invoice_id: u64,
+        percentage_bps: u32,
+        release_at: u64,
+    ) -> Result<Holdback, Error> {
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        invoice.creator.require_auth();
+        if !is_open(&invoice) {
+            return Err(Error::InvalidStatus);
+        }
+        if percentage_bps == 0 || percentage_bps > 10_000 {
+            return Err(Error::InvalidAmount);
+        }
+        let now = env.ledger().timestamp();
+        if release_at <= now || release_at > now.saturating_add(MAX_HOLDBACK_DELAY_SECS) {
+            return Err(Error::InvalidSchedule);
+        }
+        let amount = invoice
+            .total_amount
+            .checked_mul(percentage_bps as i128)
+            .ok_or(Error::InvalidAmount)?
+            / 10_000;
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let holdback = Holdback {
+            percentage_bps,
+            release_at,
+            amount,
+            released: false,
+        };
+        save_holdback(&env, invoice_id, &holdback);
+        bump_revision(&env, invoice_id, &mut invoice, symbol_short!("hold_set"));
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("hold_set"), invoice_id),
+            (percentage_bps, amount, release_at),
+        );
+        Ok(holdback)
+    }
+
+    /// Release an elapsed holdback to the invoice creator. Anyone may call
+    /// this permissionless transition after the configured time.
+    pub fn release_holdback(env: Env, invoice_id: u64) -> Result<i128, Error> {
+        let mut invoice = get_invoice(&env, invoice_id)?;
+        if invoice.status != EscrowStatus::Released {
+            return Err(Error::InvalidStatus);
+        }
+        let mut holdback = get_holdback(&env, invoice_id).ok_or(Error::ScheduleNotFound)?;
+        if holdback.released || env.ledger().timestamp() < holdback.release_at {
+            return Err(Error::ReleaseNotYetDue);
+        }
+        holdback.released = true;
+        save_holdback(&env, invoice_id, &holdback);
+        if holdback.amount > 0 {
+            token::Client::new(&env, &invoice.token).transfer(
+                &env.current_contract_address(),
+                &invoice.creator,
+                &holdback.amount,
+            );
+        }
+        append_audit(
+            &env,
+            invoice_id,
+            symbol_short!("hold_rel"),
+            Some(invoice.creator.clone()),
+            holdback.amount,
+        );
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("hold_rel"), invoice_id),
+            (invoice.creator, holdback.amount, env.ledger().timestamp()),
+        );
+        Ok(holdback.amount)
+    }
+
+    /// Read the holdback terms and release status for an invoice.
+    pub fn get_holdback(env: Env, invoice_id: u64) -> Option<Holdback> {
+        get_holdback(&env, invoice_id)
     }
 
     /// Cancel an active release schedule so it no longer gates release.

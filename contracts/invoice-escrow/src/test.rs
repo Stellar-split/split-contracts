@@ -46,6 +46,57 @@ fn mint(env: &Env, token: &Address, admin: &Address, to: &Address, amount: i128)
     let _ = admin; // kept for clarity; mock_all_auths covers the mint auth
 }
 
+#[test]
+fn holdback_is_retained_then_released_at_the_configured_time() {
+    let (env, contract_id) = setup();
+    let client = InvoiceEscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = create_token(&env, &token_admin);
+    let token_client = token::Client::new(&env, &token);
+    mint(&env, &token, &token_admin, &payer, 1_000);
+    client.initialize(&admin);
+    client.add_whitelisted_token(&admin, &token);
+    let deadline = env.ledger().timestamp() + 10_000;
+    let invoice_id = client.create_invoice(&creator, &token, &1_000, &deadline);
+    let release_at = deadline + 100;
+
+    let holdback = client.set_holdback(&invoice_id, &2_500, &release_at);
+    assert_eq!(holdback.amount, 250);
+    assert_eq!(holdback.percentage_bps, 2_500);
+    client.deposit(&payer, &invoice_id, &1_000, &0);
+    assert_eq!(token_client.balance(&creator), 750);
+    assert_eq!(token_client.balance(&contract_id), 250);
+    assert_eq!(client.get_holdback(&invoice_id).unwrap().released, false);
+
+    assert_eq!(client.try_release_holdback(&invoice_id), Err(Ok(Error::ReleaseNotYetDue)));
+    env.ledger().set_timestamp(release_at);
+    assert_eq!(client.release_holdback(&invoice_id), 250);
+    assert_eq!(token_client.balance(&creator), 1_000);
+    assert_eq!(client.get_holdback(&invoice_id).unwrap().released, true);
+    assert_eq!(client.try_release_holdback(&invoice_id), Err(Ok(Error::ReleaseNotYetDue)));
+}
+
+#[test]
+fn holdback_rejects_zero_percentage() {
+    let (env, contract_id) = setup();
+    let client = InvoiceEscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = create_token(&env, &token_admin);
+    client.initialize(&admin);
+    client.add_whitelisted_token(&admin, &token);
+    let deadline = env.ledger().timestamp() + 10_000;
+    let invoice_id = client.create_invoice(&creator, &token, &1_000, &deadline);
+    assert_eq!(
+        client.try_set_holdback(&invoice_id, &0, &(deadline + 100)),
+        Err(Ok(Error::InvalidAmount))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // initialize
 // ---------------------------------------------------------------------------
