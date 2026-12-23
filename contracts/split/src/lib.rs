@@ -212,10 +212,16 @@ mod two_phase_commit;
 pub mod advance_deposits;
 // Issue #1261: bounded dispute operation and decision audit trail.
 pub mod dispute_audit_trail;
-// Issue #1262: dispute event notification preferences and queue.
+// Issue #1262 / #1349: dispute event notifications, detection, dispatch and escalation.
 pub mod dispute_notifications;
+// Issue #1347: dispute appeal lifecycle, review, override and history.
+pub mod dispute_appeal;
+// Issue #1348: dispute evidence storage, uploads, verification and retention.
+pub mod dispute_evidence;
 // Issue #1263: dispute state and fund recovery procedures.
 pub mod dispute_recovery;
+// Issue #1353: time-locked delayed execution, tracking, unlock and notifications.
+pub mod time_lock;
 // Issue #1264: role hierarchy and permission checks.
 pub mod access_control;
 // Issue #1332: comprehensive access control (roles, permissions, enforcement, audit).
