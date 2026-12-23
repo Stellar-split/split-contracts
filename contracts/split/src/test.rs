@@ -10565,3 +10565,31 @@ fn test_1322_distribution_rejects_mismatched_totals() {
     );
     assert!(res.is_err());
 }
+
+#[test]
+fn conditional_payment_executes_or_skips_and_reports_the_result() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &200);
+
+    assert!(!c.execute_conditional_payment(
+        &payer,
+        &token_id,
+        &recipient,
+        &50,
+        &PaymentCondition::LedgerAtLeast(u32::MAX),
+    ));
+    assert_eq!(token_client(&env, &token_id).balance(&recipient), 0);
+
+    assert!(c.execute_conditional_payment(
+        &payer,
+        &token_id,
+        &recipient,
+        &75,
+        &PaymentCondition::Always,
+    ));
+    assert_eq!(token_client(&env, &token_id).balance(&recipient), 75);
+    assert_eq!(token_client(&env, &token_id).balance(&payer), 125);
+}
