@@ -370,6 +370,31 @@ pub fn get_rollback_count(env: &Env) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1364: execute_rollback helper
+// ---------------------------------------------------------------------------
+
+/// Execute a rollback: validates that rollback is permitted, increments the
+/// rollback counter, records a rollback upgrade entry and returns the previous
+/// WASM hash so the caller can pass it to
+/// `env.deployer().update_current_contract_wasm(hash)`.
+///
+/// # Panics
+/// - When no previous WASM hash is stored (nothing to roll back to).
+/// - When the rollback counter has reached [`MAX_ROLLBACK_COUNT`].
+pub fn execute_rollback(env: &Env) -> BytesN<32> {
+    assert_rollback_allowed(env);
+
+    let prev_hash: BytesN<32> = get_previous_wasm_hash(env)
+        .expect("no previous WASM hash stored; rollback not possible");
+
+    // record_upgrade with is_rollback=true handles counter increment and
+    // history entry.
+    record_upgrade(env, &prev_hash, true);
+
+    prev_hash
+}
+
+// ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
 

@@ -145,3 +145,75 @@ pub fn run_pending_migrations(env: &Env) -> u32 {
     }
     version
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1362: Migration report types and helpers
+// ---------------------------------------------------------------------------
+
+/// A structured report returned after running (or dry-running) migrations,
+/// describing the schema transition that occurred or would occur.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigrationReport {
+    /// Schema version before migrations ran.
+    pub from_version: u32,
+    /// Schema version after all pending migrations have been applied.
+    pub to_version: u32,
+    /// Number of migration steps that were (or would be) executed.
+    pub steps_run: u32,
+    /// `true` when migrations completed (or would complete) without errors.
+    pub success: bool,
+}
+
+/// Run all pending migrations and return a [`MigrationReport`] describing the
+/// outcome. Equivalent to [`run_pending_migrations`] but includes structured
+/// metadata about the transition.
+pub fn run_pending_migrations_with_report(env: &Env) -> MigrationReport {
+    let from_version = schema_version(env);
+    let mut version = from_version;
+    let mut steps_run: u32 = 0;
+
+    if version < 2 {
+        migration_v2(env);
+        version = 2;
+        set_schema_version(env, version);
+        steps_run += 1;
+    }
+    if version < 3 {
+        migration_v3(env);
+        version = 3;
+        set_schema_version(env, version);
+        steps_run += 1;
+    }
+
+    MigrationReport {
+        from_version,
+        to_version: version,
+        steps_run,
+        success: true,
+    }
+}
+
+/// Return a [`MigrationReport`] describing what [`run_pending_migrations`]
+/// *would* do, **without** writing anything to storage. The `steps_run` field
+/// reflects the number of pending migration steps; `success` is `true` when
+/// the current schema version is below [`CURRENT_SCHEMA_VERSION`] or already
+/// at it.
+pub fn dry_run_migrations(env: &Env) -> MigrationReport {
+    let from_version = schema_version(env);
+    let mut steps_pending: u32 = 0;
+
+    if from_version < 2 {
+        steps_pending += 1;
+    }
+    if from_version < 3 {
+        steps_pending += 1;
+    }
+
+    MigrationReport {
+        from_version,
+        to_version: CURRENT_SCHEMA_VERSION,
+        steps_run: steps_pending,
+        success: true,
+    }
+}

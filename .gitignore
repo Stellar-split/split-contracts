@@ -148,3 +148,5 @@ soroban_derived.json
 *.code-workspace
 .history/
 .direnv/
+.claude/
+.kiro/
