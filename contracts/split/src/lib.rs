@@ -6410,6 +6410,21 @@ impl SplitContract {
         migrations::get_invoice_meta(&env, invoice_id)
     }
 
+    // Issue #1362: Migration report entry points.
+
+    /// Run all pending storage migrations and return a structured
+    /// [`migrations::MigrationReport`]. SuperAdmin only.
+    pub fn migrate_with_report(env: Env, admin: Address) -> migrations::MigrationReport {
+        require_admin_role_unguarded(&env, &admin, AdminRole::SuperAdmin);
+        migrations::run_pending_migrations_with_report(&env)
+    }
+
+    /// Return a preview of what [`migrate_with_report`] would do without
+    /// writing to storage. No auth required.
+    pub fn get_migration_status(env: Env) -> migrations::MigrationReport {
+        migrations::dry_run_migrations(&env)
+    }
+
     // -----------------------------------------------------------------------
     // Invoice creation
     // -----------------------------------------------------------------------
@@ -16632,6 +16647,104 @@ impl SplitContract {
     }
 
     // -----------------------------------------------------------------------
+    // Issue #1364: Enhanced contract upgrade mechanism
+    // -----------------------------------------------------------------------
+
+    /// Propose an upgrade with a full manifest (version, description, breaking
+    /// changes). Stores both a [`contract_upgrade::UpgradeManifest`] and the
+    /// standard 48-hour timelock [`UpgradeProposal`]. Admin only.
+    pub fn propose_upgrade_with_manifest(
+        env: Env,
+        admin: Address,
+        manifest: contract_upgrade::UpgradeManifest,
+    ) {
+        require_admin(&env);
+        let _ = admin;
+
+        // Store the manifest for later validation/execution.
+        contract_upgrade::propose_manifest(&env, &manifest);
+
+        // Also store a standard UpgradeProposal so the existing timelock
+        // mechanism applies.
+        const FORTY_EIGHT_HOURS: u64 = 48 * 60 * 60;
+        let eligible_at = env.ledger().timestamp().saturating_add(FORTY_EIGHT_HOURS);
+        let proposal = UpgradeProposal {
+            new_wasm_hash: manifest.new_wasm_hash.clone(),
+            eligible_at,
+        };
+        env.storage()
+            .instance()
+            .set(&upgrade_proposal_key(), &proposal);
+
+        events::upgrade_proposed(&env, &manifest.new_wasm_hash, eligible_at);
+    }
+
+    /// Return the pending upgrade manifest, or `None` if none has been proposed.
+    pub fn get_upgrade_manifest(env: Env) -> Option<contract_upgrade::UpgradeManifest> {
+        contract_upgrade::get_manifest(&env)
+    }
+
+    /// Run pre-upgrade validation against the pending manifest and return the
+    /// result. Open to anyone; does not modify state.
+    pub fn validate_upgrade(env: Env) -> contract_upgrade::UpgradeValidationResult {
+        let manifest = contract_upgrade::get_manifest(&env)
+            .expect("no upgrade manifest");
+        contract_upgrade::validate_upgrade(&env, &manifest.new_wasm_hash)
+    }
+
+    /// Execute the pending manifest-backed upgrade once the 48-hour timelock
+    /// has elapsed. Records version history and clears the manifest.
+    pub fn execute_upgrade_with_manifest(env: Env) {
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&upgrade_proposal_key())
+            .expect("no upgrade proposal");
+
+        assert!(
+            env.ledger().timestamp() >= proposal.eligible_at,
+            "upgrade timelock still active"
+        );
+
+        env.storage().instance().remove(&upgrade_proposal_key());
+
+        // Record the upgrade in the versioned history (reads manifest for
+        // the new version, then clears it).
+        contract_upgrade::record_upgrade(&env, &proposal.new_wasm_hash, false);
+
+        events::upgrade_executed(&env, &proposal.new_wasm_hash);
+        env.deployer()
+            .update_current_contract_wasm(proposal.new_wasm_hash);
+    }
+
+    /// Roll back to the WASM that was active before the last upgrade.
+    /// Admin only. Limited to [`contract_upgrade::MAX_ROLLBACK_COUNT`] rollbacks.
+    pub fn rollback_upgrade(env: Env, admin: Address) {
+        require_admin(&env);
+        let _ = admin;
+
+        let prev_hash = contract_upgrade::execute_rollback(&env);
+        env.deployer().update_current_contract_wasm(prev_hash);
+    }
+
+    /// Return the bounded upgrade history log (most recent entries last).
+    pub fn get_upgrade_history(env: Env) -> Vec<contract_upgrade::UpgradeHistoryEntry> {
+        contract_upgrade::get_upgrade_history(&env)
+    }
+
+    /// Return the current semantic version of the contract.
+    pub fn get_contract_version(env: Env) -> contract_upgrade::ContractVersion {
+        contract_upgrade::get_version(&env)
+    }
+
+    /// Reset the rollback counter after a stable upgrade. Admin only.
+    pub fn reset_upgrade_rollback_counter(env: Env, admin: Address) {
+        require_admin(&env);
+        let _ = admin;
+        contract_upgrade::reset_rollback_counter(&env);
+    }
+
+    // -----------------------------------------------------------------------
     // Issue #315: Payment delegation — third-party pays on behalf of another
     // -----------------------------------------------------------------------
 
@@ -21825,6 +21938,12 @@ impl SplitContract {
     /// Stats, rules, metric values and recent alerts in one read.
     pub fn get_monitoring_dashboard(env: Env) -> monitoring::MonitoringDashboard {
         monitoring::dashboard(&env)
+    }
+
+    // Issue #1363: get_alert_receiver — return the current alert receiver, if set.
+    /// Return the alert receiver contract address, or `None` if none is set.
+    pub fn get_alert_receiver(env: Env) -> Option<Address> {
+        monitoring::get_receiver(&env)
     }
 }
 
