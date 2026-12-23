@@ -81,6 +81,8 @@ mod constants;
 mod error;
 mod payment_schedule_optimizer;
 mod payment_orchestration;
+mod revenue_royalty;
+pub use revenue_royalty::{RevenueDistribution, RevenueSharePlan, RoyaltyPayment, RoyaltySchedule};
 // Issue #1326: Payment confirmation state management.
 pub mod payment_confirmation;
 pub mod payment_history;
