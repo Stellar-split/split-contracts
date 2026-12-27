@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn ledger_conditions_are_deterministic() {
         let env = Env::default();
-        env.ledger().set_sequence(100);
+        env.ledger().set_sequence_number(100);
         let payer = Address::generate(&env);
         let token_address = Address::generate(&env);
 
