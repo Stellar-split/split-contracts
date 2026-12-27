@@ -10,7 +10,7 @@
 use soroban_sdk::{contractimpl, contracttype, symbol_short, Env, Map, String, Symbol};
 
 use crate::invoice_validation::{load_invoice, InvoiceExtError};
-use crate::InvoiceEscrowContract;
+use crate::{InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 
 /// Maximum number of metadata keys per invoice.
 pub const MAX_ENTRIES: u32 = 8;

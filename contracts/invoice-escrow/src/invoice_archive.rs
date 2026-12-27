@@ -14,7 +14,7 @@ use soroban_sdk::{contractimpl, contracttype, symbol_short, Address, Env};
 
 use crate::invoice_validation::{admin_or_err, load_invoice, InvoiceExtError};
 use crate::types::EscrowStatus;
-use crate::InvoiceEscrowContract;
+use crate::{InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 
 /// Compact archived form of an invoice.
 #[contracttype]

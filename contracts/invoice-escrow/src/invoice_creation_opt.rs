@@ -11,7 +11,7 @@
 //! authorising or writing anything. Behaviour of creation is locked by tests.
 
 use crate::errors::Error;
-use crate::{admin_key, validate_deadline, InvoiceEscrowContract};
+use crate::{admin_key, validate_deadline, InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 use soroban_sdk::{contractimpl, Env};
 
 #[contractimpl]

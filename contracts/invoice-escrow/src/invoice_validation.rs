@@ -12,7 +12,7 @@
 use soroban_sdk::{contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec};
 
 use crate::types::EscrowInvoice;
-use crate::InvoiceEscrowContract;
+use crate::{InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 
 /// Errors for the invoice extension modules (codes 1301..).
 #[contracterror]

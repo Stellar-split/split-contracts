@@ -6,7 +6,7 @@
 //! items still proceed. A [`BatchReport`] gives per-item results (progress
 //! tracking) and the latest report per creator is stored for later lookup.
 
-use crate::InvoiceEscrowContract;
+use crate::{create_invoice_unauthed, InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 use soroban_sdk::{contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec};
 
 /// Maximum entries in one batch.
@@ -69,11 +69,12 @@ impl InvoiceEscrowContract {
         if entries.len() > MAX_BATCH {
             return Err(BatchError::BatchTooLarge);
         }
+        creator.require_auth();
         let mut ids = Vec::new(&env);
         let mut codes = Vec::new(&env);
         let mut ok = 0u32;
         for e in entries.iter() {
-            match Self::create_invoice(env.clone(), creator.clone(), e.token, e.total_amount, e.deadline) {
+            match create_invoice_unauthed(env.clone(), creator.clone(), e.token, e.total_amount, e.deadline) {
                 Ok(id) => {
                     ok += 1;
                     ids.push_back(id);

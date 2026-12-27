@@ -4,7 +4,7 @@
 //! duration in seconds). Applying it creates a normal invoice through the
 //! existing `create_invoice` path, with optional per-call overrides.
 
-use crate::{InvoiceEscrowContract};
+use crate::{create_invoice_unauthed, InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 use soroban_sdk::{contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol};
 
 /// Errors for the templates module (codes 1411-1419).
@@ -116,7 +116,7 @@ impl InvoiceEscrowContract {
         let total = total_override.unwrap_or(t.total_amount);
         let dur = duration_override.unwrap_or(t.duration_secs);
         let deadline = env.ledger().timestamp().saturating_add(dur);
-        Self::create_invoice(env, t.owner, t.token, total, deadline)
+        create_invoice_unauthed(env, t.owner, t.token, total, deadline)
             .map_err(|_| TemplateError::CreationFailed)
     }
 }

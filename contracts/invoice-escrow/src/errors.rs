@@ -119,6 +119,8 @@ pub enum Error {
     InvalidEvidence = 53,
     /// Caller is not a participant in the dispute.
     UnauthorizedEvidence = 54,
+    /// Fee basis points exceed 10000 (100%).
+    InvalidFeeRate = 55,
 }
 
 /// Returns a human-readable recovery suggestion for the given error.
@@ -343,6 +345,10 @@ pub fn get_recovery_suggestion(error: Error) -> String {
             &Env::default(),
             "Only a dispute participant or configured arbiter may submit evidence.",
         ),
+        Error::InvalidFeeRate => String::from_str(
+            &Env::default(),
+            "Fee rate must be between 0 and 10000 basis points.",
+        ),
     }
 }
 
@@ -403,6 +409,7 @@ pub fn error_from_code(code: u32) -> Option<Error> {
         52 => Some(Error::ReminderAlreadySent),
         53 => Some(Error::InvalidEvidence),
         54 => Some(Error::UnauthorizedEvidence),
+        55 => Some(Error::InvalidFeeRate),
         _ => None,
     }
 }

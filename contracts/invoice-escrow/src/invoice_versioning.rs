@@ -6,7 +6,7 @@
 //! the change log. History is capped at [`MAX_VERSIONS`] entries per invoice.
 
 use crate::types::EscrowStatus;
-use crate::{admin_key, get_invoice, save_invoice, validate_deadline, InvoiceEscrowContract};
+use crate::{admin_key, get_invoice, save_invoice, validate_deadline, InvoiceEscrowContract, InvoiceEscrowContractArgs, InvoiceEscrowContractClient};
 use soroban_sdk::{contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec};
 
 /// Maximum snapshots kept per invoice.

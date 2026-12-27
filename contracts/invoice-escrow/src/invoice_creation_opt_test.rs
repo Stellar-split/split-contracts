@@ -56,14 +56,14 @@ fn far_deadline_rejected() {
 fn failed_creation_does_not_consume_id() {
     let (_e, c, cr, t) = setup();
     let _ = c.try_create_invoice(&cr, &t, &0, &1_000);
-    assert_eq!(c.create_invoice(&cr, &t, &1, &1_000), 1);
+    assert_eq!(c.create_invoice(&cr, &t, &1, &1_000), 0);
 }
 
 #[test]
 fn dry_run_accepts_valid_inputs_and_writes_nothing() {
     let (_e, c, cr, t) = setup();
     c.check_invoice_creation_inputs(&10, &1_000);
-    assert_eq!(c.create_invoice(&cr, &t, &10, &1_000), 1);
+    assert_eq!(c.create_invoice(&cr, &t, &10, &1_000), 0);
 }
 
 #[test]

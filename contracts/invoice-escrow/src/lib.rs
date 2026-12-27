@@ -79,6 +79,7 @@ use types::{
     OracleReading, OracleSource, OptionalApprovalStatus, OptionalDisputeStatus, OptionalRefundReason,
     OptionalScheduleStatus, PriceComparator, PriceData, RefundGrace, RefundGraceStatus,
     RefundReason, ReleaseSchedule, ScheduleStatus, DisputeEvidence, Holdback,
+    EscrowAnalytics, EscrowArchive, EscrowAuditEntry, EscrowReport, FeeConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -461,7 +462,7 @@ fn get_holdback(env: &Env, id: u64) -> Option<Holdback> {
 fn save_holdback(env: &Env, id: u64, holdback: &Holdback) {
     let storage = env.storage().persistent();
     storage.set(&holdback_key(id), holdback);
-    let max_ttl = storage.max_ttl();
+    let max_ttl = env.storage().max_ttl();
     storage.extend_ttl(&holdback_key(id), max_ttl, max_ttl);
     storage.extend_ttl(&invoice_key(id), max_ttl, max_ttl);
 }
@@ -871,6 +872,70 @@ fn emit_token_whitelist_updated(env: &Env, token: &Address, whitelisted: bool) {
 #[contract]
 pub struct InvoiceEscrowContract;
 
+/// Creation body shared by every entry point. The caller must already have
+/// authorized `creator`: Soroban rejects a second `require_auth` in one frame.
+pub(crate) fn create_invoice_unauthed(
+    env: Env,
+    creator: Address,
+    token: Address,
+    total_amount: i128,
+    deadline: u64,
+) -> Result<u64, Error> {
+    if !env.storage().instance().has(&admin_key()) {
+        return Err(Error::NotInitialized);
+    }
+    if total_amount <= 0 {
+        return Err(Error::InvalidTotalAmount);
+    }
+    validate_deadline(&env, deadline)?;
+    let id: u64 = env
+        .storage()
+        .instance()
+        .get(&counter_key())
+        .unwrap_or(0u64);
+    let next_id = id.checked_add(1).expect("invoice counter overflow");
+    env.storage().instance().set(&counter_key(), &next_id);
+
+    let invoice = EscrowInvoice {
+        creator: creator.clone(),
+        token,
+        total_amount,
+        funded_amount: 0,
+        deadline,
+        status: EscrowStatus::Pending,
+        refund_reason: OptionalRefundReason::None,
+        revision: 0,
+    };
+    save_invoice(&env, id, &invoice);
+    append_audit(&env, id, symbol_short!("created"), Some(creator.clone()), total_amount);
+
+    let mut stats = get_global_stats(&env);
+    stats.invoices_created = stats.invoices_created.saturating_add(1);
+    save_global_stats(&env, &stats);
+
+    // Snapshot the current default grace period so later changes to the
+    // default never alter the terms of an existing invoice.
+    let default_grace: u64 = env
+        .storage()
+        .instance()
+        .get(&default_grace_key())
+        .unwrap_or(0);
+    if default_grace > 0 {
+        save_grace(
+            &env,
+            id,
+            &RefundGrace {
+                grace_secs: default_grace,
+                extension_secs: 0,
+                waived: false,
+            },
+        );
+    }
+
+    emit_invoice_created(&env, id, &creator, total_amount, deadline);
+    Ok(id)
+}
+
 #[contractimpl]
 impl InvoiceEscrowContract {
     // -----------------------------------------------------------------------
@@ -1125,61 +1190,8 @@ impl InvoiceEscrowContract {
         total_amount: i128,
         deadline: u64,
     ) -> Result<u64, Error> {
-        if !env.storage().instance().has(&admin_key()) {
-            return Err(Error::NotInitialized);
-        }
-        if total_amount <= 0 {
-            return Err(Error::InvalidTotalAmount);
-        }
-        validate_deadline(&env, deadline)?;
         creator.require_auth();
-
-        let id: u64 = env
-            .storage()
-            .instance()
-            .get(&counter_key())
-            .unwrap_or(0u64);
-        let next_id = id.checked_add(1).expect("invoice counter overflow");
-        env.storage().instance().set(&counter_key(), &next_id);
-
-        let invoice = EscrowInvoice {
-            creator: creator.clone(),
-            token,
-            total_amount,
-            funded_amount: 0,
-            deadline,
-            status: EscrowStatus::Pending,
-            refund_reason: OptionalRefundReason::None,
-            revision: 0,
-        };
-        save_invoice(&env, id, &invoice);
-        append_audit(&env, id, symbol_short!("created"), Some(creator.clone()), total_amount);
-
-        let mut stats = get_global_stats(&env);
-        stats.invoices_created = stats.invoices_created.saturating_add(1);
-        save_global_stats(&env, &stats);
-
-        // Snapshot the current default grace period so later changes to the
-        // default never alter the terms of an existing invoice.
-        let default_grace: u64 = env
-            .storage()
-            .instance()
-            .get(&default_grace_key())
-            .unwrap_or(0);
-        if default_grace > 0 {
-            save_grace(
-                &env,
-                id,
-                &RefundGrace {
-                    grace_secs: default_grace,
-                    extension_secs: 0,
-                    waived: false,
-                },
-            );
-        }
-
-        emit_invoice_created(&env, id, &creator, total_amount, deadline);
-        Ok(id)
+        create_invoice_unauthed(env, creator, token, total_amount, deadline)
     }
 
     /// Deposit funds toward an invoice.
