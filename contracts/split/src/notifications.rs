@@ -69,7 +69,6 @@ pub const MAX_TEMPLATES: u32 = 30;
 pub const MAX_MESSAGE_LEN: u32 = 512;
 /// Maximum number of recent invoice event notifications retained per invoice.
 const MAX_TRACKED_EVENTS: u32 = 50;
-=======
 
 // ---------------------------------------------------------------------------
 // Limits
